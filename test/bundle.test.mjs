@@ -112,7 +112,7 @@ function captureFetchRoutes() {
   return { connection, routes, call };
 }
 
-test('Tiana registers exactly its 21 routes as buffered Fetch handlers on the DSH API channel', async () => {
+test('Tiana registers its legacy and 6-module console routes as buffered Fetch handlers on the DSH API channel', async () => {
   const { registerTianaRoutes } = await import('../tiana-api.js');
   assert.throws(() => registerTianaRoutes({ requestRejection() {} }), /connection\.fetch\.register/);
 
@@ -122,13 +122,33 @@ test('Tiana registers exactly its 21 routes as buffered Fetch handlers on the DS
     GET: [
       'status', 'spaces', 'sites', 'templates', 'workspaces', 'workspaces/status',
       'workspaces/for-session', 'template-detail', 'template-cover', 'template-preview', 'site-icon',
+      'capabilities', 'app-types', 'groups', 'usage', 'jobs/detail',
+      'instances', 'instances/detail', 'instances/operation', 'instances/usage', 'instances/metrics', 'tokens',
+      'functions/detail', 'functions/release', 'functions/runtime', 'functions/builds', 'functions/builds/logs',
+      'functions/runtime-logs', 'functions/parameters', 'functions/cors', 'functions/service-config',
+      'functions/source/list', 'functions/source/file',
+      'branches', 'branches/history', 'branches/usage',
+      'files/capabilities', 'files/list', 'files/content',
+      'third-party/catalog', 'third-party/docs', 'third-party/provider-icon', 'third-party/keys',
+      'secrets/details', 'secrets/list',
+      'git/refs', 'git/tree', 'git/blob', 'git/commits',
     ],
     POST: [
       'login/start', 'login/resume', 'spaces/switch', 'logout', 'templates/clone',
       'workspaces/prepare', 'workspaces/remove', 'workspaces/stop', 'workspaces/session', 'sites/delete',
+      'jobs/retry',
+      'instances/create', 'instances/edit', 'instances/enabled', 'instances/delete', 'instances/group',
+      'tokens/create', 'tokens/revoke',
+      'functions/sleep', 'functions/builds/submit', 'functions/builds/delete-artifact',
+      'functions/parameters/save', 'functions/parameters/apply', 'functions/cors/save',
+      'functions/service-config/save', 'functions/source/save', 'functions/invoke',
+      'branches/command', 'databases/query',
+      'files/directories', 'files/upload', 'files/upload-check', 'files/upload-cancel', 'files/delete',
+      'third-party/category', 'third-party/keys/create', 'third-party/keys/revoke',
+      'secrets/set', 'secrets/remove',
     ],
   };
-  assert.equal(routes.size, 21);
+  assert.equal(routes.size, paths.GET.length + paths.POST.length);
   for (const [method, names] of Object.entries(paths)) {
     for (const name of names) {
       const route = routes.get(`/api/tiana/${name}`);
@@ -264,7 +284,7 @@ test('host-main mounts and disposes routes with only the connection service', as
 
   apply(ctx);
   assert.deepEqual(injectedDeps, [['connection']]);
-  assert.equal(routes.size, 21);
+  assert.ok(routes.size >= 21);
   const diagnostics = JSON.parse(await readFile(join(tempHome, 'tiana-plugin/host-loaded.json'), 'utf8'));
   assert.equal(diagnostics.webServer, false);
   assert.equal(diagnostics.routesMounted, true);

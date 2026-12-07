@@ -31,6 +31,7 @@
     "dsh": ">=0.2.2-rc.1"
   },
   "scripts": {
+    "build": "node scripts/build-client.mjs",
     "bootstrap": "node scripts/bootstrap.mjs",
     "test": "node --test test/*.test.mjs",
     "pack:check": "npm pack --dry-run",
@@ -47,6 +48,7 @@
   },
   "files": [
     "host-main.js",
+    "host/*.js",
     "install.js",
     "tiana-api.js",
     "preview-bind.js",
@@ -80,5 +82,9 @@
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
     "vite": "^7.3.7"
+  },
+  "dependencies": {
+    "@libsql/client": "^0.18.0",
+    "@tianacloud/serverless": "^0.3.3"
   }
 }
