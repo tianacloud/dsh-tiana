@@ -23,6 +23,8 @@ import { pathToFileURL, fileURLToPath } from 'node:url';
 import { probeSandboxSupport, runConfined } from './confined-run.js';
 import { dshHome, runCommand, tianaCommand } from './install.js';
 import { listenOnReservedAddresses } from './preview-bind.js';
+import { clearDataPlaneTokenCache } from './host/data-plane.js';
+import { registerConsoleRoutes } from './host/routes-console.js';
 
 const STATUS_TIMEOUT_MS = 15_000;
 const AUTH_TIMEOUT_MS = 30_000;
@@ -2252,10 +2254,13 @@ export function registerTianaRoutes(connection, options = {}) {
 
   add('POST', '/api/tiana/spaces/switch', async ({ query, signal }) => {
     const id = query.get('id') ?? '';
-    return switchSpace(id, { signal });
+    const result = await switchSpace(id, { signal });
+    clearDataPlaneTokenCache();
+    return result;
   });
 
   add('POST', '/api/tiana/logout', async ({ signal }) => {
+    clearDataPlaneTokenCache();
     const result = await logout({ signal });
     return { ok: result.ok, error: result.error };
   });
@@ -2399,6 +2404,7 @@ export function registerTianaRoutes(connection, options = {}) {
   register('/api/tiana/template-cover', ['GET', 'HEAD'], templateCoverResponse);
   register('/api/tiana/template-preview', ['GET', 'HEAD'], templatePreviewResponse);
   register('/api/tiana/site-icon', ['GET', 'HEAD'], siteIconResponse);
+  disposers.push(...registerConsoleRoutes(connection));
 
   resolveSandbox = options.resolveSandbox ?? (() => undefined);
   void repairGuidedSessions(options.resolveSessionController).catch(() => undefined);

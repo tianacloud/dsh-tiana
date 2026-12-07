@@ -18,6 +18,23 @@ Browse and preview app templates in the plugin, clone one locally, and open a pr
 
 Use **My Sites** to open and manage your published apps, or switch spaces to view other projects.
 
+### Manage TianaCloud console resources in DSH
+
+The plugin includes 6 built-in TianaCloud console management pages so you can operate cloud resources without leaving DSH:
+
+- **Backend Services (Functions)**: Manage function instances, inspect and edit source files, trigger builds, view build/runtime logs, edit parameters and CORS/service config, run invoke tests, and monitor metrics.
+- **Databases**: Manage SQLite database instances and branches, with an integrated SQL workbench featuring table inspection and write-SQL confirmation safeguards.
+- **File Storage**: Browse cloud directories, monitor storage usage, upload files with size pre-checks and conflict handling, and delete objects.
+- **Third-Party Services**: Enable or disable service categories, browse provider catalogs and API docs, and create or revoke API keys.
+- **Secrets**: Inspect vault status, load secret keys on demand, and set or remove secrets.
+- **Code Repositories (Git)**: Manage cloud Git repository instances and browse refs, commit history, directory trees, and file contents on demand.
+
+## Architecture & security
+
+- **Local host proxy**: All management API calls and data-plane operations (SQLite queries, Git browsing, and function invocations) run through the local DSH host process; credentials never leave the local machine or reach the browser UI.
+- **Scoped credentials & space isolation**: The host reads only the local CLI access token (never refresh tokens). Short-lived data-plane endpoint tokens are cached in memory per account, space generation, and instance, and are immediately purged on space switch or sign-out.
+- **Sensitive operation boundaries**: Vault initialization, plaintext connection details, and security passphrase recovery remain strictly in the Tiana Console web UI and are not exposed by plugin host routes.
+
 ## Installation
 
 Requires DSH `0.2.2-rc.1+` and Node.js `22.13+`.
@@ -57,6 +74,16 @@ If you use a different DSH profile, replace `web` with its name.
    > Deploy this web app to TianaCloud and give me its URL.
 
 3. **Start from a template**: Browse templates from the Tiana sidebar, clone one locally, customize it in chat with local preview, and publish when ready.
+
+## Development & verification
+
+```sh
+npm ci
+npm run build        # Build the client bundle (client.js) with esbuild
+npm test             # Run host route, data-plane, and bundle unit tests
+npm run test:ui      # Run Playwright end-to-end console UI tests
+npm run pack:check   # Inspect the npm publish file list (dry-run)
+```
 
 ---
 
