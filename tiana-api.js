@@ -21,7 +21,16 @@ import { dirname, extname, isAbsolute, join, resolve, sep } from 'node:path';
 import { DatabaseSync } from 'node:sqlite';
 import { pathToFileURL, fileURLToPath } from 'node:url';
 import { probeSandboxSupport, runConfined } from './confined-run.js';
-import { dshHome, runCommand, tianaCommand } from './install.js';
+import {
+  bootstrap,
+  dshHome,
+  getBootstrapSnapshot,
+  isTianaOnPath,
+  resolveTianaEnv,
+  runCommand,
+  tianaCommand,
+  waitForCliReady,
+} from './install.js';
 import { listenOnReservedAddresses } from './preview-bind.js';
 import { clearDataPlaneTokenCache } from './host/data-plane.js';
 import { registerConsoleRoutes } from './host/routes-console.js';
@@ -208,6 +217,7 @@ const WORKSPACES = new Map();
 const WORKSPACE_REMOVALS = new Map();
 /** Resolves DSH's `sandbox` service; set while the routes are registered. */
 let resolveSandbox = () => undefined;
+let logHost = () => {};
 let workspacesLoaded = false;
 let workspacesLoadPromise = null;
 let workspacePersistTail = Promise.resolve();
@@ -287,17 +297,51 @@ async function fetchTemplateCover(name, version, { signal } = {}) {
  * @param {AbortSignal} [options.signal] - cancellation.
  * @returns {Promise<object>} parsed envelope plus exit facts.
  */
-async function runTiana(args, { timeoutMs = LIST_TIMEOUT_MS, signal } = {}) {
+async function runTiana(args, { timeoutMs = LIST_TIMEOUT_MS, signal, run = runCommand } = {}) {
   try {
-    const result = await runCommand(tianaCommand(), args, {
-      env: commandEnvironment(),
+    let execEnv = await resolveTianaEnv({ env: commandEnvironment(), run, signal });
+    if (!isTianaOnPath(execEnv)) {
+      await waitForCliReady({ signal });
+      execEnv = await resolveTianaEnv({ env: commandEnvironment(), run, signal, forceRefresh: true });
+    }
+    const result = await run(tianaCommand(), args, {
+      env: execEnv,
       timeoutMs,
       signal,
       stdoutLimit: MAX_JSON_CHARS,
     });
     const payload = parseJson(result.stdout) ?? parseJson(result.stderr);
+    const hasObjectPayload = payload !== null && typeof payload === 'object' && !Array.isArray(payload);
+    if (!hasObjectPayload && result.code !== 0) {
+      const detail = firstNonEmptyLine(result.stderr || result.stdout);
+      logHost(`cli ${args[0] ?? ''} exited ${result.code}${detail ? `: ${detail.slice(0, 200)}` : ''}`);
+      if (!isTianaOnPath(execEnv)) {
+        return {
+          status: 'failed',
+          exitCode: 127,
+          stdout: result.stdout,
+          stderr: result.stderr,
+          error: {
+            code: 'CLI_MISSING',
+            message: 'Tiana CLI is not installed or not on PATH.',
+            next_action: 'Re-enable the Tiana plugin or click Retry setup to install it.',
+          },
+        };
+      }
+      return {
+        status: 'failed',
+        exitCode: result.code ?? 1,
+        stdout: result.stdout,
+        stderr: result.stderr,
+        error: {
+          code: 'CLI_FAILED',
+          message: detail || `Tiana CLI exited with code ${result.code}.`,
+          next_action: 'Check the Tiana CLI installation and retry.',
+        },
+      };
+    }
     return {
-      ...(payload !== null && typeof payload === 'object' && !Array.isArray(payload) ? payload : {}),
+      ...(hasObjectPayload ? payload : {}),
       exitCode: result.code,
       stdout: result.stdout,
       stderr: result.stderr,
@@ -310,7 +354,7 @@ async function runTiana(args, { timeoutMs = LIST_TIMEOUT_MS, signal } = {}) {
         error: {
           code: 'CLI_MISSING',
           message: 'Tiana CLI is not installed or not on PATH.',
-          next_action: 'Re-enable the Tiana plugin to run its bootstrap, or run node scripts/bootstrap.mjs.',
+          next_action: 'Re-enable the Tiana plugin or click Retry setup to install it.',
         },
       };
     }
@@ -332,10 +376,11 @@ async function runTiana(args, { timeoutMs = LIST_TIMEOUT_MS, signal } = {}) {
  * @param {object} [options] - execution options.
  * @returns {Promise<object>} `{ loggedIn, error }`.
  */
-export async function authStatus({ signal } = {}) {
+export async function authStatus({ signal, run } = {}) {
   const result = await runTiana(['status', '--json'], {
     timeoutMs: STATUS_TIMEOUT_MS,
     signal,
+    run,
   });
   const error = normalizeError(result.error);
   return {
@@ -351,11 +396,12 @@ export async function authStatus({ signal } = {}) {
  * @param {object} [options] - execution options.
  * @returns {Promise<object>} normalized login result.
  */
-export async function loginStart({ signal } = {}) {
+export async function loginStart({ signal, run } = {}) {
   return normalizeLogin(
     await runTiana(['login', '--start', '--no-open', '--json'], {
       timeoutMs: AUTH_TIMEOUT_MS,
       signal,
+      run,
     }),
   );
 }
@@ -2235,6 +2281,19 @@ export function registerTianaRoutes(connection, options = {}) {
     async (context) => jsonResponse(200, await handler(context)),
   );
 
+  add('GET', '/api/tiana/bootstrap', async () => {
+    return { ok: true, ...getBootstrapSnapshot() };
+  });
+
+  add('POST', '/api/tiana/bootstrap/retry', async () => {
+    if (typeof options.retryBootstrap === 'function') {
+      options.retryBootstrap();
+    } else {
+      void bootstrap({ log: options.log }).catch(() => {});
+    }
+    return { ok: true, ...getBootstrapSnapshot() };
+  });
+
   add('GET', '/api/tiana/status', async ({ signal }) => {
     const status = await authStatus({ signal });
     return { ok: true, loggedIn: status.loggedIn, error: status.error };
@@ -2407,12 +2466,14 @@ export function registerTianaRoutes(connection, options = {}) {
   disposers.push(...registerConsoleRoutes(connection));
 
   resolveSandbox = options.resolveSandbox ?? (() => undefined);
+  logHost = typeof options.log === 'function' ? options.log : () => {};
   void repairGuidedSessions(options.resolveSessionController).catch(() => undefined);
   void seedExistingGuidedSessions(options.resolveSessionController).catch(() => undefined);
 
   return async () => {
     closeAllWorkspacePreviews();
     resolveSandbox = () => undefined;
+    logHost = () => {};
     await Promise.all(disposers.map((dispose) => dispose()));
   };
 }
@@ -2485,6 +2546,15 @@ function normalizeError(error) {
       ? error.next_action
       : typeof error.nextAction === 'string' ? error.nextAction : '',
   };
+}
+
+function firstNonEmptyLine(text) {
+  if (typeof text !== 'string') return '';
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.length > 0) return trimmed;
+  }
+  return '';
 }
 
 function parseJson(text) {

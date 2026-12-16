@@ -292,6 +292,21 @@ window.__ModuleLoader__.load({
       'templates.loading': 'Loading templates…',
       'templates.loadError': 'Could not load templates',
       'templates.retry': 'Retry',
+      'bootstrap.title': 'Setting up Tiana',
+      'bootstrap.subtitle': 'Preparing the Tiana CLI and official skills for first-time use.',
+      'bootstrap.errorTitle': 'Setup failed',
+      'bootstrap.retry': 'Retry setup',
+      'bootstrap.retrying': 'Retrying setup…',
+      'bootstrap.step.check_cli': 'Check local environment & Tiana CLI',
+      'bootstrap.step.install_cli': 'Install / update Tiana CLI',
+      'bootstrap.step.install_skills': 'Install official Tiana skills',
+      'bootstrap.status.pending': 'Pending',
+      'bootstrap.status.running': 'In progress',
+      'bootstrap.status.done': 'Done',
+      'bootstrap.status.error': 'Failed',
+      'bootstrap.detail.missing': 'CLI not found, installing',
+      'bootstrap.detail.mirror': 'Using China mirror for faster download',
+      'bootstrap.detail.version': 'Version',
     };
 
     const zh = {
@@ -487,6 +502,21 @@ window.__ModuleLoader__.load({
       'templates.loading': '正在加载模板…',
       'templates.loadError': '模板加载失败',
       'templates.retry': '重试',
+      'bootstrap.title': '正在初始化 Tiana',
+      'bootstrap.subtitle': '首次使用正在准备 Tiana CLI 与官方技能，完成后即可使用。',
+      'bootstrap.errorTitle': '初始化失败',
+      'bootstrap.retry': '重试初始化',
+      'bootstrap.retrying': '正在重试…',
+      'bootstrap.step.check_cli': '检查本地环境与 Tiana CLI',
+      'bootstrap.step.install_cli': '安装 / 更新 Tiana CLI',
+      'bootstrap.step.install_skills': '安装官方 Tiana 技能',
+      'bootstrap.status.pending': '等待中',
+      'bootstrap.status.running': '进行中',
+      'bootstrap.status.done': '已完成',
+      'bootstrap.status.error': '失败',
+      'bootstrap.detail.missing': '未检测到 CLI，准备安装',
+      'bootstrap.detail.mirror': '已回退至中国镜像源加速下载',
+      'bootstrap.detail.version': '版本',
     };
 
     const ACCENTS = {
@@ -1191,9 +1221,107 @@ window.__ModuleLoader__.load({
       );
     }
 
+    function formatBootstrapDetail(t, step) {
+      if (!step?.detail) return null;
+      if (step.status === 'error') return step.detail;
+      if (step.detail === 'missing') return t('bootstrap.detail.missing');
+      if (step.detail === 'china-mirror') return t('bootstrap.detail.mirror');
+      if (/^\d+\.\d+\.\d+/.test(step.detail)) return `${t('bootstrap.detail.version')} ${step.detail}`;
+      return step.detail;
+    }
+
+    function BootstrapOverlay({ t, state, retrying, onRetry }) {
+      if (!state || state.blocking !== true) return null;
+      const isError = state.phase === 'error';
+      const steps = Array.isArray(state.steps) && state.steps.length > 0
+        ? state.steps
+        : [
+            { id: 'check_cli', status: 'pending', detail: null },
+            { id: 'install_cli', status: 'pending', detail: null },
+            { id: 'install_skills', status: 'pending', detail: null },
+          ];
+      return h(
+        'div',
+        {
+          className: 'tiana-bootstrap-mask',
+          role: 'dialog',
+          'aria-modal': 'true',
+          'aria-labelledby': 'tiana-bootstrap-title',
+        },
+        h(
+          'div',
+          { className: 'tiana-bootstrap-card' },
+          h(
+            'div',
+            { className: 'tiana-bootstrap-head' },
+            h('div', { className: `tiana-bootstrap-icon${isError ? ' is-error' : ''}` }, h(Icon, { name: 'spark', size: 20 })),
+            h(
+              'div',
+              { className: 'tiana-bootstrap-heading' },
+              h('h2', { id: 'tiana-bootstrap-title', className: 'tiana-bootstrap-title' }, isError ? t('bootstrap.errorTitle') : t('bootstrap.title')),
+              h('p', { className: 'tiana-bootstrap-subtitle' }, t('bootstrap.subtitle')),
+            ),
+          ),
+          h(
+            'ol',
+            { className: 'tiana-bootstrap-steps' },
+            steps.map((step) => {
+              const status = step.status || 'pending';
+              const detailText = formatBootstrapDetail(t, step);
+              const showDetail = detailText && (status !== 'error' || step.detail !== state.error);
+              return h(
+                'li',
+                { key: step.id, className: `tiana-bootstrap-step is-${status}` },
+                h(
+                  'span',
+                  { className: `tiana-bootstrap-indicator is-${status}`, 'aria-hidden': true },
+                  status === 'running'
+                    ? h(Spinner)
+                    : status === 'done'
+                      ? h(Icon, { name: 'check', size: 13 })
+                      : status === 'error'
+                        ? h(Icon, { name: 'x', size: 13 })
+                        : h('span', { className: 'tiana-bootstrap-dot' }),
+                ),
+                h(
+                  'div',
+                  { className: 'tiana-bootstrap-step-body' },
+                  h(
+                    'div',
+                    { className: 'tiana-bootstrap-step-row' },
+                    h('span', { className: 'tiana-bootstrap-step-name' }, t(`bootstrap.step.${step.id}`)),
+                    h('span', { className: `tiana-bootstrap-badge is-${status}` }, t(`bootstrap.status.${status}`)),
+                  ),
+                  showDetail ? h('div', { className: 'tiana-bootstrap-step-detail' }, detailText) : null,
+                ),
+              );
+            }),
+          ),
+          isError
+            ? h(
+                'div',
+                { className: 'tiana-bootstrap-error-box', role: 'alert' },
+                h('div', { className: 'tiana-bootstrap-error-text' }, state.error || t('bootstrap.errorTitle')),
+                h(
+                  'button',
+                  {
+                    type: 'button',
+                    className: 'tiana-btn tiana-btn-primary tiana-bootstrap-retry',
+                    onClick: onRetry,
+                    disabled: retrying,
+                  },
+                  retrying ? t('bootstrap.retrying') : t('bootstrap.retry'),
+                ),
+              )
+            : null,
+        ),
+      );
+    }
+
     function AccountBadge({
       t,
       auth,
+      loginError,
       onLogout,
       onLogin,
       onCancelLogin,
@@ -1209,9 +1337,11 @@ window.__ModuleLoader__.load({
       const loginBusy = auth.phase === 'checking' || auth.phase === 'starting';
       const loginLabel = auth.phase === 'checking'
         ? t('auth.checking')
-        : auth.phase === 'pending'
-          ? t('auth.pendingShort')
-          : t('auth.login');
+        : auth.phase === 'starting'
+          ? t('auth.starting')
+          : auth.phase === 'pending'
+            ? t('auth.pendingShort')
+            : t('auth.login');
       return h(
         'div',
         { className: `tiana-account${connected && spaces.length > 1 ? ' has-spaces' : ''}` },
@@ -1247,6 +1377,9 @@ window.__ModuleLoader__.load({
                 { type: 'button', className: 'tiana-account-login', onClick: onLogin, disabled: loginBusy },
                 loginLabel,
               ),
+        !connected && loginError
+          ? h('p', { className: 'tiana-account-error', role: 'alert' }, authErrorText(t, loginError))
+          : null,
         connected && spaces.length > 1
           ? h(
               'div',
@@ -3439,6 +3572,10 @@ window.__ModuleLoader__.load({
       const [notice, setNotice] = React.useState(null);
       const [auth, setAuth] = React.useState({ phase: 'checking', error: null });
       const [login, setLogin] = React.useState(null);
+      const [bootstrapState, setBootstrapState] = React.useState(null);
+      const [bootstrapRetrying, setBootstrapRetrying] = React.useState(false);
+      const wasBlockingRef = React.useRef(false);
+      const statusTriggeredRef = React.useRef(false);
       const [sitesData, setSitesData] = React.useState({ loading: false, items: [], error: null, page: 1, total: 0, totalPages: 0 });
       const siteRequestRef = React.useRef(0);
       const siteBusyRef = React.useRef(false);
@@ -3813,9 +3950,91 @@ window.__ModuleLoader__.load({
         }
       }, []);
 
-      React.useEffect(() => {
+      const triggerStatusOnce = React.useCallback(() => {
+        statusTriggeredRef.current = true;
         void checkStatus();
       }, [checkStatus]);
+
+      React.useEffect(() => {
+        let cancelled = false;
+        void tianaFetch('/api/tiana/bootstrap')
+          .then((payload) => {
+            if (cancelled) return;
+            if (payload?.blocking === true) {
+              wasBlockingRef.current = true;
+              setBootstrapState(payload);
+              return;
+            }
+            setBootstrapState(payload?.blocking === false ? payload : null);
+            triggerStatusOnce();
+          })
+          .catch(() => {
+            if (cancelled) return;
+            setBootstrapState(null);
+            triggerStatusOnce();
+          });
+        return () => { cancelled = true; };
+      }, [triggerStatusOnce]);
+
+      React.useEffect(() => {
+        if (bootstrapState?.blocking !== true || bootstrapState?.phase !== 'running') {
+          return undefined;
+        }
+        let cancelled = false;
+        let timer;
+        const poll = async () => {
+          try {
+            const payload = await tianaFetch('/api/tiana/bootstrap');
+            if (cancelled) return;
+            if (payload?.blocking === true) {
+              wasBlockingRef.current = true;
+              setBootstrapState(payload);
+              if (payload.phase === 'running') {
+                timer = setTimeout(poll, 800);
+              }
+              return;
+            }
+            setBootstrapState(payload?.blocking === false ? payload : null);
+            if (wasBlockingRef.current || !statusTriggeredRef.current) {
+              wasBlockingRef.current = false;
+              triggerStatusOnce();
+            }
+          } catch {
+            if (cancelled) return;
+            timer = setTimeout(poll, 800);
+          }
+        };
+        timer = setTimeout(poll, 800);
+        return () => {
+          cancelled = true;
+          clearTimeout(timer);
+        };
+      }, [bootstrapState?.blocking, bootstrapState?.phase, triggerStatusOnce]);
+
+      const retryBootstrap = React.useCallback(async () => {
+        if (bootstrapRetrying) return;
+        setBootstrapRetrying(true);
+        try {
+          const payload = await tianaFetch('/api/tiana/bootstrap/retry', { method: 'POST' });
+          if (payload?.blocking === true) {
+            wasBlockingRef.current = true;
+            setBootstrapState(payload);
+          } else {
+            wasBlockingRef.current = false;
+            setBootstrapState(payload?.blocking === false ? payload : null);
+            triggerStatusOnce();
+          }
+        } catch (error) {
+          setBootstrapState((current) => ({
+            ...(current ?? { phase: 'error', blocking: true, ready: false, steps: [] }),
+            phase: 'error',
+            blocking: true,
+            error: error instanceof Error ? error.message : String(error),
+          }));
+        } finally {
+          setBootstrapRetrying(false);
+        }
+      }, [bootstrapRetrying, triggerStatusOnce]);
 
       React.useEffect(() => {
         if (section !== 'templates') return undefined;
@@ -4568,6 +4787,7 @@ window.__ModuleLoader__.load({
               : h(AccountBadge, {
                   t,
                   auth,
+                  loginError: login?.error ?? (auth.phase === 'error' ? auth.error : null),
                   onLogout: logout,
                   onLogin: directLogin,
                   onCancelLogin: cancelLogin,
@@ -4700,6 +4920,12 @@ window.__ModuleLoader__.load({
                 }),
           ),
         ),
+        h(BootstrapOverlay, {
+          t,
+          state: bootstrapState,
+          retrying: bootstrapRetrying,
+          onRetry: retryBootstrap,
+        }),
         h(ConfirmDialog, {
           open: pendingLeaveAction !== null,
           title: t('dirty.title'),
@@ -4748,6 +4974,7 @@ window.__ModuleLoader__.load({
     const CSS_TEXT = `
       .tiana-root, .tiana-root * { box-sizing: border-box; }
       .tiana-root {
+        position: relative;
         display: flex;
         height: 100%;
         min-height: 0;
@@ -5351,6 +5578,95 @@ window.__ModuleLoader__.load({
       .tiana-space-option-meta { color: var(--dsw-alias-label-secondary); font-size: 9px; }
       .tiana-space-status { flex: none; font-size: 10px; color: var(--dsw-alias-label-secondary); }
       .tiana-space-error { font-size: 10px; line-height: 14px; color: var(--dsw-alias-state-error-primary, #d05b5b); }
+      .tiana-account-error {
+        margin: 0; font-size: 10px; line-height: 14px;
+        color: var(--dsw-alias-state-error-primary, #d05b5b);
+        word-break: break-word;
+      }
+      .tiana-bootstrap-mask {
+        position: absolute; inset: 0; z-index: 40;
+        display: flex; align-items: center; justify-content: center;
+        padding: 16px;
+        background: color-mix(in srgb, var(--dsw-alias-bg-base) 82%, transparent);
+        backdrop-filter: blur(4px);
+      }
+      .tiana-bootstrap-card {
+        width: calc(100% - 32px); max-width: 440px; padding: 24px;
+        border: 1px solid var(--dsw-alias-border-l1); border-radius: 14px;
+        background: var(--dsw-alias-bg-layer-1);
+        box-shadow: 0 18px 48px rgba(0, 0, 0, 0.22);
+        display: flex; flex-direction: column; gap: 18px;
+      }
+      .tiana-bootstrap-head { display: flex; align-items: flex-start; gap: 12px; }
+      .tiana-bootstrap-icon {
+        width: 40px; height: 40px; border-radius: 11px; flex: none;
+        display: flex; align-items: center; justify-content: center;
+        background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-brand-primary);
+      }
+      .tiana-bootstrap-icon.is-error { color: var(--dsw-alias-state-error-primary, #d05b5b); }
+      .tiana-bootstrap-heading { min-width: 0; }
+      .tiana-bootstrap-title { margin: 0; font-size: 16px; line-height: 22px; font-weight: 600; }
+      .tiana-bootstrap-subtitle {
+        margin: 4px 0 0; font-size: 12px; line-height: 18px;
+        color: var(--dsw-alias-label-secondary);
+      }
+      .tiana-bootstrap-steps {
+        list-style: none; margin: 0; padding: 0;
+        display: flex; flex-direction: column; gap: 10px;
+      }
+      .tiana-bootstrap-step {
+        display: flex; align-items: flex-start; gap: 10px;
+        padding: 10px 12px; border-radius: 10px;
+        border: 1px solid var(--dsw-alias-border-l1);
+        background: var(--dsw-alias-bg-base);
+      }
+      .tiana-bootstrap-step.is-running { border-color: var(--dsw-alias-brand-primary); }
+      .tiana-bootstrap-step.is-error { border-color: var(--dsw-alias-state-error-primary, #d05b5b); }
+      .tiana-bootstrap-indicator {
+        width: 20px; height: 20px; border-radius: 50%; flex: none;
+        display: inline-flex; align-items: center; justify-content: center;
+        margin-top: 1px;
+        background: var(--dsw-alias-bg-layer-2); color: var(--dsw-alias-label-secondary);
+      }
+      .tiana-bootstrap-indicator.is-running { background: transparent; color: var(--dsw-alias-brand-primary); }
+      .tiana-bootstrap-indicator.is-done {
+        background: color-mix(in srgb, var(--dsw-alias-brand-primary) 14%, transparent);
+        color: var(--dsw-alias-brand-primary);
+      }
+      .tiana-bootstrap-indicator.is-error {
+        background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d05b5b) 14%, transparent);
+        color: var(--dsw-alias-state-error-primary, #d05b5b);
+      }
+      .tiana-bootstrap-dot {
+        width: 6px; height: 6px; border-radius: 50%;
+        background: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary));
+      }
+      .tiana-bootstrap-step-body { flex: 1; min-width: 0; display: flex; flex-direction: column; gap: 3px; }
+      .tiana-bootstrap-step-row { display: flex; align-items: center; justify-content: space-between; gap: 8px; }
+      .tiana-bootstrap-step-name { font-size: 13px; line-height: 18px; font-weight: 500; }
+      .tiana-bootstrap-badge {
+        flex: none; font-size: 11px; line-height: 16px;
+        color: var(--dsw-alias-label-secondary);
+      }
+      .tiana-bootstrap-badge.is-running { color: var(--dsw-alias-brand-primary); font-weight: 600; }
+      .tiana-bootstrap-badge.is-done { color: var(--dsw-alias-brand-primary); }
+      .tiana-bootstrap-badge.is-error { color: var(--dsw-alias-state-error-primary, #d05b5b); font-weight: 600; }
+      .tiana-bootstrap-step-detail {
+        font-size: 11px; line-height: 16px; color: var(--dsw-alias-label-secondary);
+        word-break: break-word;
+      }
+      .tiana-bootstrap-error-box {
+        display: flex; flex-direction: column; gap: 10px;
+        padding: 12px; border-radius: 10px;
+        border: 1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary, #d05b5b) 40%, transparent);
+        background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d05b5b) 8%, transparent);
+      }
+      .tiana-bootstrap-error-text {
+        font-size: 12px; line-height: 18px;
+        color: var(--dsw-alias-state-error-primary, #d05b5b);
+        word-break: break-word;
+      }
+      .tiana-bootstrap-retry { align-self: flex-end; }
       .tiana-account-dot {
         width: 6px; height: 6px; border-radius: 50%; flex: none;
         background: var(--dsw-alias-state-idle-primary);

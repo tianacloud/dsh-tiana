@@ -11,17 +11,19 @@
  * `scripts/bootstrap.mjs`. State is written under `$DSH_HOME/tiana-plugin/`.
  */
 import { spawn } from 'node:child_process';
-import { accessSync, constants as fsConstants } from 'node:fs';
+import { accessSync, constants as fsConstants, statSync } from 'node:fs';
 import { access, mkdir, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { StringDecoder } from 'node:string_decoder';
-import { delimiter, dirname, join } from 'node:path';
+import { dirname, join } from 'node:path';
 
 const CLI_PACKAGE = '@tianacloud/cli@latest';
 const SKILLS_PACKAGE = '@tianacloud/agent-skills@latest';
-const CLI_REGISTRY = 'https://registry.npmjs.org/';
+export const CHINA_MIRROR_REGISTRY = 'https://registry.npmmirror.com';
 const MAX_OUTPUT = 64 * 1024;
 const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
+const INSTALL_ATTEMPT_TIMEOUT_MS = 90 * 1000;
+const NPM_PREFIX_TIMEOUT_MS = 10 * 1000;
 const CLI_CHECK_TIMEOUT_MS = 15 * 1000;
 
 /** Tiana CLI versions below this floor are upgraded during bootstrap. */
@@ -35,6 +37,73 @@ export const SKILL_NAMES = [
   'tiana-sqlite',
   'tiana-web',
 ];
+
+function createInitialSnapshot() {
+  return {
+    phase: 'idle',
+    blocking: false,
+    ready: false,
+    startedAt: null,
+    finishedAt: null,
+    cliVersion: null,
+    cliBinDir: null,
+    registry: null,
+    error: null,
+    steps: [
+      { id: 'check_cli', status: 'pending', detail: null },
+      { id: 'install_cli', status: 'pending', detail: null },
+      { id: 'install_skills', status: 'pending', detail: null },
+    ],
+  };
+}
+
+let running;
+let currentSnapshot = createInitialSnapshot();
+let lastBootstrapHome = null;
+let cliReadyDeferred = null;
+let cachedNpmPrefix = null;
+
+/**
+ * Return a deep-cloned snapshot of the current bootstrap state.
+ */
+export function getBootstrapSnapshot() {
+  return {
+    ...currentSnapshot,
+    steps: currentSnapshot.steps.map((step) => ({ ...step })),
+  };
+}
+
+/**
+ * Reset module-scoped bootstrap and prefix caches (for isolated unit tests).
+ */
+export function resetBootstrapStateForTests() {
+  running = undefined;
+  currentSnapshot = createInitialSnapshot();
+  lastBootstrapHome = null;
+  cliReadyDeferred = null;
+  cachedNpmPrefix = null;
+}
+
+/**
+ * Wait until an in-flight bootstrap finishes installing the CLI.
+ * Never rejects due to bootstrap failure so callers can execute and surface real errors.
+ */
+export async function waitForCliReady({ signal } = {}) {
+  if (running === undefined || cliReadyDeferred === null) return;
+  if (signal?.aborted) throw abortError();
+  if (!signal) {
+    await cliReadyDeferred.promise;
+    return;
+  }
+  await new Promise((resolve, reject) => {
+    const onAbort = () => reject(abortError());
+    signal.addEventListener('abort', onAbort, { once: true });
+    cliReadyDeferred.promise.then(() => {
+      signal.removeEventListener('abort', onAbort);
+      resolve();
+    });
+  });
+}
 
 /**
  * Resolve the DSH home that owns the private skill root.
@@ -129,10 +198,10 @@ export function runCommand(command, args, options = {}) {
     };
     const stop = () => {
       if (child.exitCode !== null || child.signalCode !== null) return;
-      const kill = signal => {
+      const kill = (sig) => {
         try {
-          if (killProcessGroup && process.platform !== 'win32') process.kill(-child.pid, signal);
-          else child.kill(signal);
+          if (killProcessGroup && process.platform !== 'win32') process.kill(-child.pid, sig);
+          else child.kill(sig);
         } catch { /* Process already exited. */ }
       };
       kill('SIGTERM');
@@ -176,6 +245,83 @@ export function runCommand(command, args, options = {}) {
 }
 
 /**
+ * Resolve npm's configured global installation prefix via `npm prefix -g`.
+ */
+export async function resolveNpmGlobalPrefix({
+  env = process.env,
+  run = runCommand,
+  signal,
+  forceRefresh = false,
+} = {}) {
+  const useCache = run === runCommand;
+  const cacheKey = `${getEnvCaseInsensitive(env, 'npm_config_prefix') ?? ''}|${getPathValue(env)}`;
+  if (useCache && !forceRefresh && cachedNpmPrefix !== null && cachedNpmPrefix.key === cacheKey) {
+    return cachedNpmPrefix.prefix;
+  }
+  try {
+    const result = await run(commandName('npm'), ['prefix', '-g'], {
+      env,
+      timeoutMs: NPM_PREFIX_TIMEOUT_MS,
+      signal,
+    });
+    const prefix = result.code === 0 ? firstNonEmptyLine(result.stdout) || undefined : undefined;
+    if (useCache) cachedNpmPrefix = { key: cacheKey, prefix };
+    return prefix;
+  } catch (error) {
+    if (error?.code === 'ABORTED') throw error;
+    if (useCache) cachedNpmPrefix = { key: cacheKey, prefix: undefined };
+    return undefined;
+  }
+}
+
+/**
+ * Compute the directory containing global npm binaries for a given prefix.
+ */
+export function npmGlobalBinDir(prefix, platform = process.platform) {
+  if (typeof prefix !== 'string') return undefined;
+  const trimmed = prefix.trim();
+  if (trimmed.length === 0) return undefined;
+  return platform === 'win32' ? trimmed : join(trimmed, 'bin');
+}
+
+async function resolveTianaEnvWithPrefix({
+  env = process.env,
+  run = runCommand,
+  signal,
+  forceRefresh = false,
+  platform = process.platform,
+} = {}) {
+  const baseEnv = { ...env, TIANA_FROM: 'dsh' };
+  const prefix = await resolveNpmGlobalPrefix({ env: baseEnv, run, signal, forceRefresh });
+  const candidates = [];
+  const prefixBin = npmGlobalBinDir(prefix, platform);
+  if (prefixBin) candidates.push(prefixBin);
+  if (platform === 'win32') {
+    const appData = getEnvCaseInsensitive(baseEnv, 'APPDATA');
+    if (typeof appData === 'string' && appData.trim().length > 0) {
+      candidates.push(join(appData.trim(), 'npm'));
+    }
+  }
+  const existing = candidates.filter((dir) => isExistingDir(dir));
+  return { env: prependPathEntries(baseEnv, existing, platform), prefix };
+}
+
+/**
+ * Build a child environment with `TIANA_FROM=dsh` and npm's global bin directory on PATH.
+ */
+export async function resolveTianaEnv(options = {}) {
+  const { env } = await resolveTianaEnvWithPrefix(options);
+  return env;
+}
+
+/**
+ * Check whether the `tiana` executable is resolvable on PATH in the given environment.
+ */
+export function isTianaOnPath(env = process.env, platform = process.platform) {
+  return findTianaExecutable(env, platform) !== undefined;
+}
+
+/**
  * Install or refresh the CLI and DSH-only official skills to latest.
  * @param {object} [options] - bootstrap options.
  * @param {NodeJS.ProcessEnv} [options.env] - environment to read.
@@ -192,14 +338,47 @@ export async function bootstrap(options = {}) {
   return running;
 }
 
-let running;
+function setStep(id, status, detail = null) {
+  currentSnapshot.steps = currentSnapshot.steps.map((step) => (
+    step.id === id ? { ...step, status, detail } : step
+  ));
+}
 
 async function runBootstrap({ env = process.env, log = () => {}, run = runCommand, signal } = {}) {
   const home = dshHome(env);
   const skillsDir = skillsDirectory(env);
+  const startedAt = new Date().toISOString();
+  const wasReady = currentSnapshot.ready === true && lastBootstrapHome === home;
+  lastBootstrapHome = home;
+
+  cliReadyDeferred = Promise.withResolvers();
+  let cliReadyResolved = false;
+  const resolveCliReady = () => {
+    if (cliReadyResolved) return;
+    cliReadyResolved = true;
+    cliReadyDeferred?.resolve();
+  };
+
+  currentSnapshot = {
+    phase: 'running',
+    blocking: !wasReady,
+    ready: wasReady,
+    startedAt,
+    finishedAt: null,
+    cliVersion: wasReady ? currentSnapshot.cliVersion : null,
+    cliBinDir: wasReady ? currentSnapshot.cliBinDir : null,
+    registry: null,
+    error: null,
+    steps: [
+      { id: 'check_cli', status: 'running', detail: null },
+      { id: 'install_cli', status: 'pending', detail: null },
+      { id: 'install_skills', status: 'pending', detail: null },
+    ],
+  };
+
   const state = {
     status: 'running',
-    startedAt: new Date().toISOString(),
+    startedAt,
     dshHome: home,
     skillsDir,
     cli: {},
@@ -210,13 +389,44 @@ async function runBootstrap({ env = process.env, log = () => {}, run = runComman
   try {
     throwIfAborted(signal);
 
-    const before = await readCliVersion(env, run, signal);
+    let { env: tianaEnv, prefix: initialPrefix } = await resolveTianaEnvWithPrefix({ env, run, signal });
+    const initialBinDir = findTianaBinDir(tianaEnv) ?? npmGlobalBinDir(initialPrefix) ?? null;
+    if (initialBinDir) currentSnapshot.cliBinDir = initialBinDir;
+
+    const before = await readCliVersion(tianaEnv, run, signal);
+    const hasSkills = await skillsPresent(skillsDir);
+    setStep('check_cli', 'done', before ? before.join('.') : 'missing');
+
+    if (before !== undefined && versionAtLeast(before, MIN_CLI_VERSION) && hasSkills) {
+      currentSnapshot.ready = true;
+      currentSnapshot.blocking = false;
+      currentSnapshot.cliVersion = before.join('.');
+      resolveCliReady();
+    } else {
+      currentSnapshot.ready = false;
+      currentSnapshot.blocking = true;
+    }
+
+    throwIfAborted(signal);
+    setStep('install_cli', 'running', null);
     log('Installing or updating the Tiana CLI to npm latest');
-    await installCli(env, run, log, signal);
+    const cliInstall = await installCli(env, run, log, signal, () => {
+      setStep('install_cli', 'running', 'china-mirror');
+      currentSnapshot.registry = 'china-mirror';
+    }, initialPrefix);
+    if (cliInstall.registry) currentSnapshot.registry = cliInstall.registry;
+
+    const refreshed = await resolveTianaEnvWithPrefix({ env, run, signal, forceRefresh: true });
+    tianaEnv = refreshed.env;
+    const resolvedBinDir = findTianaBinDir(tianaEnv) ?? npmGlobalBinDir(refreshed.prefix) ?? currentSnapshot.cliBinDir;
+    currentSnapshot.cliBinDir = resolvedBinDir;
+
     state.cli.installed = before === undefined;
     state.cli.upgraded = before !== undefined;
-    const after = await readCliVersion(env, run, signal);
+    state.cli.binDir = resolvedBinDir;
+    state.cli.registry = cliInstall.registry;
 
+    const after = await readCliVersion(tianaEnv, run, signal);
     if (after === undefined) {
       throw new Error('Tiana CLI is still unavailable after installation');
     }
@@ -224,26 +434,59 @@ async function runBootstrap({ env = process.env, log = () => {}, run = runComman
       throw new Error(`Tiana CLI ${after.join('.')} is below the required ${MIN_CLI_VERSION.join('.')}`);
     }
     state.cli.version = after.join('.');
+    currentSnapshot.cliVersion = state.cli.version;
+    setStep('install_cli', 'done', state.cli.version);
+    resolveCliReady();
 
     throwIfAborted(signal);
+    setStep('install_skills', 'running', null);
     log(`Installing or updating Tiana skills to npm latest in ${skillsDir}`);
-    await installSkills(env, skillsDir, run, log, signal);
+    const skillsInstall = await installSkills(tianaEnv, skillsDir, run, log, signal, () => {
+      setStep('install_skills', 'running', 'china-mirror');
+      currentSnapshot.registry = 'china-mirror';
+    });
+    if (!currentSnapshot.registry && skillsInstall.registry) {
+      currentSnapshot.registry = skillsInstall.registry;
+    }
     if (!(await skillsPresent(skillsDir))) {
       throw new Error(`Tiana skills are incomplete under ${skillsDir}`);
     }
     state.skills.installed = true;
+    state.skills.registry = skillsInstall.registry;
+    setStep('install_skills', 'done', null);
+
+    const finishedAt = new Date().toISOString();
+    currentSnapshot.phase = 'ready';
+    currentSnapshot.ready = true;
+    currentSnapshot.blocking = false;
+    currentSnapshot.finishedAt = finishedAt;
 
     state.status = 'ok';
-    state.finishedAt = new Date().toISOString();
+    state.finishedAt = finishedAt;
+    state.steps = currentSnapshot.steps.map((step) => ({ ...step }));
     await writeState(env, state);
     log(`Tiana is ready: CLI ${state.cli.version}; skills in ${skillsDir}`);
     return state;
   } catch (error) {
+    const message = error instanceof Error ? error.message : String(error);
+    const finishedAt = new Date().toISOString();
+    const activeStep = currentSnapshot.steps.find((step) => step.status === 'running');
+    if (activeStep) {
+      setStep(activeStep.id, 'error', message);
+    }
+    currentSnapshot.phase = 'error';
+    currentSnapshot.error = message;
+    currentSnapshot.finishedAt = finishedAt;
+    currentSnapshot.blocking = !currentSnapshot.ready;
+
     state.status = 'error';
-    state.finishedAt = new Date().toISOString();
-    state.error = error instanceof Error ? error.message : String(error);
+    state.finishedAt = finishedAt;
+    state.error = message;
+    state.steps = currentSnapshot.steps.map((step) => ({ ...step }));
     await writeState(env, state).catch(() => {});
     throw error;
+  } finally {
+    resolveCliReady();
   }
 }
 
@@ -262,70 +505,239 @@ async function readCliVersion(env, run, signal) {
   }
 }
 
-async function installCli(env, run, log, signal) {
-  const attempts = [];
+async function installCli(env, run, log, signal, onRegistryFallback, resolvedPrefix) {
+  const npmPrefix = resolvedPrefix ?? await resolveNpmGlobalPrefix({ env, run, signal });
+  const npmWritable = process.platform === 'win32'
+    ? true
+    : npmPrefix !== undefined ? isWritableDir(npmPrefix) : undefined;
   const pnpmHome = findPnpmHome(env);
-  if (pnpmHome !== undefined) {
-    attempts.push({
-      command: commandName('pnpm'),
-      args: ['add', '-g', CLI_PACKAGE],
-      env: { ...env, PNPM_HOME: pnpmHome },
-    });
-  }
-  attempts.push({
-    command: commandName('npm'),
-    args: ['install', '-g', CLI_PACKAGE, `--registry=${CLI_REGISTRY}`],
-    env,
-  });
+  const pnpmWritable = pnpmHome !== undefined
+    ? (process.platform === 'win32' ? true : isWritableDir(pnpmHome))
+    : false;
 
-  let lastError;
-  for (const attempt of attempts) {
-    throwIfAborted(signal);
-    try {
-      log(`Running ${attempt.command} ${attempt.args.join(' ')}`);
-      const result = await run(attempt.command, attempt.args, {
-        env: attempt.env,
-        signal,
-      });
-      if (result.code === 0) return;
-      lastError = new Error(`${attempt.command} exited with ${result.code}: ${lastOutput(result)}`);
-      log(lastError.message);
-    } catch (error) {
-      if (error?.code === 'ENOENT' || error?.code === 'EACCES') {
-        lastError = error;
-        continue;
+  const npmManager = {
+    command: commandName('npm'),
+    localArgs: ['install', '-g', CLI_PACKAGE],
+    mirrorArgs: ['install', '-g', CLI_PACKAGE, `--registry=${CHINA_MIRROR_REGISTRY}`],
+    env,
+  };
+  const pnpmManager = pnpmHome !== undefined
+    ? {
+        command: commandName('pnpm'),
+        localArgs: ['add', '-g', CLI_PACKAGE],
+        mirrorArgs: ['add', '-g', CLI_PACKAGE, `--registry=${CHINA_MIRROR_REGISTRY}`],
+        env: { ...env, PNPM_HOME: pnpmHome },
       }
-      lastError = error;
+    : null;
+
+  const managers = [];
+  if (npmWritable === false && pnpmManager !== null && pnpmWritable) {
+    managers.push(pnpmManager, npmManager);
+  } else {
+    managers.push(npmManager);
+    if (pnpmManager !== null && pnpmWritable) {
+      managers.push(pnpmManager);
     }
   }
 
-  throw lastError ?? new Error('No package manager was available to install the Tiana CLI');
+  return runRegistryInstall(
+    managers,
+    run,
+    log,
+    signal,
+    onRegistryFallback,
+    'No package manager was available to install the Tiana CLI',
+  );
 }
 
-async function installSkills(env, skillsDir, run, log, signal) {
-  const attempts = [
-    [commandName('npx'), ['--yes', SKILLS_PACKAGE, 'install', '--dir', skillsDir]],
-    [commandName('pnpm'), ['dlx', SKILLS_PACKAGE, 'install', '--dir', skillsDir]],
+async function installSkills(env, skillsDir, run, log, signal, onRegistryFallback) {
+  const managers = [
+    {
+      command: commandName('npx'),
+      localArgs: ['--yes', SKILLS_PACKAGE, 'install', '--dir', skillsDir],
+      mirrorArgs: ['--yes', `--registry=${CHINA_MIRROR_REGISTRY}`, SKILLS_PACKAGE, 'install', '--dir', skillsDir],
+      env,
+    },
+    {
+      command: commandName('pnpm'),
+      localArgs: ['dlx', SKILLS_PACKAGE, 'install', '--dir', skillsDir],
+      mirrorArgs: ['dlx', SKILLS_PACKAGE, 'install', '--dir', skillsDir],
+      env,
+    },
   ];
-  let lastError;
 
-  for (const [command, args] of attempts) {
+  return runRegistryInstall(
+    managers,
+    run,
+    log,
+    signal,
+    onRegistryFallback,
+    'No installer was available to install the Tiana skills',
+  );
+}
+
+async function runRegistryInstall(managers, run, log, signal, onRegistryFallback, fallbackErrorMessage) {
+  let lastError;
+  for (const manager of managers) {
     throwIfAborted(signal);
+    const localEnv = withRegistryTimeoutEnv(manager.env);
+    let skipMirror = isChinaMirrorConfigured(manager.env);
+
     try {
-      log(`Running ${command} ${args.join(' ')}`);
-      const result = await run(command, args, { env, signal });
-      if (result.code === 0) return;
-      lastError = new Error(`${command} exited with ${result.code}: ${lastOutput(result)}`);
-    } catch (error) {
-      if (error?.code === 'ENOENT') {
-        lastError = error;
-        continue;
+      log(`Running ${manager.command} ${manager.localArgs.join(' ')}`);
+      const result = await run(manager.command, manager.localArgs, {
+        env: localEnv,
+        timeoutMs: INSTALL_ATTEMPT_TIMEOUT_MS,
+        signal,
+      });
+      if (result.code === 0) {
+        return { registry: skipMirror ? 'china-mirror' : 'local' };
       }
+      lastError = new Error(`${manager.command} exited with ${result.code}: ${lastOutput(result)}`);
+      log(lastError.message);
+    } catch (error) {
+      if (error?.code === 'ABORTED') throw error;
       lastError = error;
+      if (error?.code === 'ENOENT' || error?.code === 'EACCES') {
+        skipMirror = true;
+      } else {
+        log(error instanceof Error ? error.message : String(error));
+      }
+    }
+
+    if (skipMirror) continue;
+
+    throwIfAborted(signal);
+    onRegistryFallback?.(CHINA_MIRROR_REGISTRY);
+    const mirrorEnv = withRegistryTimeoutEnv({
+      ...manager.env,
+      npm_config_registry: CHINA_MIRROR_REGISTRY,
+    });
+
+    try {
+      log(`Retrying with China mirror: ${manager.command} ${manager.mirrorArgs.join(' ')}`);
+      const result = await run(manager.command, manager.mirrorArgs, {
+        env: mirrorEnv,
+        timeoutMs: INSTALL_ATTEMPT_TIMEOUT_MS,
+        signal,
+      });
+      if (result.code === 0) {
+        return { registry: 'china-mirror' };
+      }
+      lastError = new Error(`${manager.command} exited with ${result.code}: ${lastOutput(result)}`);
+      log(lastError.message);
+    } catch (error) {
+      if (error?.code === 'ABORTED') throw error;
+      lastError = error;
+      log(error instanceof Error ? error.message : String(error));
     }
   }
 
-  throw lastError ?? new Error('No installer was available to install the Tiana skills');
+  throw lastError ?? new Error(fallbackErrorMessage);
+}
+
+function withRegistryTimeoutEnv(env) {
+  const next = { ...env };
+  if (getEnvCaseInsensitive(next, 'npm_config_fetch_retries') === undefined) {
+    next.npm_config_fetch_retries = '1';
+  }
+  if (getEnvCaseInsensitive(next, 'npm_config_fetch_timeout') === undefined) {
+    next.npm_config_fetch_timeout = '15000';
+  }
+  return next;
+}
+
+function isChinaMirrorConfigured(env) {
+  const configured = getEnvCaseInsensitive(env, 'npm_config_registry');
+  if (typeof configured !== 'string' || configured.trim().length === 0) return false;
+  return normalizeRegistryUrl(configured) === normalizeRegistryUrl(CHINA_MIRROR_REGISTRY);
+}
+
+function normalizeRegistryUrl(value) {
+  return value.trim().replace(/\/+$/, '').toLowerCase();
+}
+
+function getEnvCaseInsensitive(env, name) {
+  if (env[name] !== undefined) return env[name];
+  const lower = name.toLowerCase();
+  for (const key of Object.keys(env)) {
+    if (key.toLowerCase() === lower) return env[key];
+  }
+  return undefined;
+}
+
+function getPathKey(env) {
+  if (Object.hasOwn(env, 'PATH')) return 'PATH';
+  for (const key of Object.keys(env)) {
+    if (key.toUpperCase() === 'PATH') return key;
+  }
+  return 'PATH';
+}
+
+function getPathValue(env) {
+  const key = getPathKey(env);
+  return typeof env[key] === 'string' ? env[key] : '';
+}
+
+function normalizePathEntry(dir, platform) {
+  const trimmed = dir.trim();
+  if (platform === 'win32') {
+    const stripped = trimmed.replace(/[\\/]+$/, '');
+    return (stripped.endsWith(':') ? `${stripped}\\` : stripped).toLowerCase();
+  }
+  return trimmed.length > 1 ? trimmed.replace(/\/+$/, '') : trimmed;
+}
+
+function prependPathEntries(env, dirs, platform = process.platform) {
+  if (!Array.isArray(dirs) || dirs.length === 0) return env;
+  const sep = platform === 'win32' ? ';' : ':';
+  const pathKey = getPathKey(env);
+  const existingValue = getPathValue(env);
+  const existingEntries = existingValue === '' ? [] : existingValue.split(sep).filter(Boolean);
+  const seen = new Set(existingEntries.map((entry) => normalizePathEntry(entry, platform)));
+  const additions = [];
+
+  for (const dir of dirs) {
+    if (typeof dir !== 'string' || dir.trim().length === 0) continue;
+    const normalized = normalizePathEntry(dir, platform);
+    if (seen.has(normalized)) continue;
+    seen.add(normalized);
+    additions.push(dir.trim());
+  }
+
+  if (additions.length === 0) return env;
+  return {
+    ...env,
+    [pathKey]: [...additions, ...existingEntries].join(sep),
+  };
+}
+
+function isExistingDir(dir) {
+  try {
+    return statSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isWritableDir(targetPath) {
+  if (typeof targetPath !== 'string' || targetPath.trim().length === 0) return undefined;
+  let current = targetPath.trim();
+  while (true) {
+    try {
+      accessSync(current, fsConstants.F_OK);
+      try {
+        accessSync(current, fsConstants.W_OK);
+        return true;
+      } catch {
+        return false;
+      }
+    } catch {
+      const parent = dirname(current);
+      if (parent === current) return false;
+      current = parent;
+    }
+  }
 }
 
 async function skillsPresent(skillsDir) {
@@ -370,20 +782,24 @@ function commandName(name) {
   return process.platform === 'win32' ? `${name}.cmd` : name;
 }
 
-/**
- * Locate a user-owned pnpm home so a global install needs no root permissions.
- * `pnpm add -g` refuses to run without a known global bin directory unless
- * `PNPM_HOME` is set; the directory containing the `pnpm` executable is that
- * same bin directory and is already on PATH.
- * @param {NodeJS.ProcessEnv} env - environment to read.
- * @returns {string | undefined} absolute pnpm home.
- */
-function findPnpmHome(env) {
+function findTianaExecutable(env, platform = process.platform) {
+  const names = platform === 'win32' ? ['tiana.cmd', 'tiana.exe', 'tiana'] : ['tiana'];
+  return findOnPath(getPathValue(env), names, platform);
+}
+
+function findTianaBinDir(env, platform = process.platform) {
+  const executable = findTianaExecutable(env, platform);
+  return executable !== undefined ? dirname(executable) : undefined;
+}
+
+function findPnpmHome(env, platform = process.platform) {
   const configured = env.PNPM_HOME?.trim();
   if (configured !== undefined && configured.length > 0) return configured;
-  const executable = findOnPath(env.PATH ?? '', process.platform === 'win32'
-    ? ['pnpm.cmd', 'pnpm.exe', 'pnpm']
-    : ['pnpm']);
+  const executable = findOnPath(
+    getPathValue(env),
+    platform === 'win32' ? ['pnpm.cmd', 'pnpm.exe', 'pnpm'] : ['pnpm'],
+    platform,
+  );
   if (executable === undefined) return undefined;
   const candidate = dirname(executable);
   try {
@@ -394,13 +810,15 @@ function findPnpmHome(env) {
   }
 }
 
-function findOnPath(pathValue, names) {
-  for (const directory of pathValue.split(delimiter)) {
+function findOnPath(pathValue, names, platform = process.platform) {
+  const sep = platform === 'win32' ? ';' : ':';
+  const mode = platform === 'win32' ? fsConstants.F_OK : fsConstants.X_OK;
+  for (const directory of pathValue.split(sep)) {
     if (directory === '') continue;
     for (const name of names) {
       const candidate = join(directory, name);
       try {
-        accessSync(candidate, fsConstants.X_OK);
+        accessSync(candidate, mode);
         return candidate;
       } catch {
         // keep looking
@@ -408,6 +826,15 @@ function findOnPath(pathValue, names) {
     }
   }
   return undefined;
+}
+
+function firstNonEmptyLine(text) {
+  if (typeof text !== 'string') return '';
+  for (const line of text.split(/\r?\n/)) {
+    const trimmed = line.trim();
+    if (trimmed.length > 0) return trimmed;
+  }
+  return '';
 }
 
 function tail(existing, chunk) {

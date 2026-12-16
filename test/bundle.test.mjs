@@ -120,7 +120,7 @@ test('Tiana registers its legacy and 6-module console routes as buffered Fetch h
   const dispose = registerTianaRoutes(connection);
   const paths = {
     GET: [
-      'status', 'spaces', 'sites', 'templates', 'workspaces', 'workspaces/status',
+      'bootstrap', 'status', 'spaces', 'sites', 'templates', 'workspaces', 'workspaces/status',
       'workspaces/for-session', 'template-detail', 'template-cover', 'template-preview', 'site-icon',
       'capabilities', 'app-types', 'groups', 'usage', 'jobs/detail',
       'instances', 'instances/detail', 'instances/operation', 'instances/usage', 'instances/metrics', 'tokens',
@@ -134,7 +134,7 @@ test('Tiana registers its legacy and 6-module console routes as buffered Fetch h
       'git/refs', 'git/tree', 'git/blob', 'git/commits',
     ],
     POST: [
-      'login/start', 'login/resume', 'spaces/switch', 'logout', 'templates/clone',
+      'bootstrap/retry', 'login/start', 'login/resume', 'spaces/switch', 'logout', 'templates/clone',
       'workspaces/prepare', 'workspaces/remove', 'workspaces/stop', 'workspaces/session', 'sites/delete',
       'jobs/retry',
       'instances/create', 'instances/edit', 'instances/enabled', 'instances/delete', 'instances/group',

@@ -53,6 +53,21 @@ function writeHostDiagnostics(ctx, extra = {}) {
  */
 export function apply(ctx) {
   const controller = new AbortController();
+  const log = (message) => ctx.logger.info(`[tiana] ${message}`);
+  const startBootstrap = () => {
+    void bootstrap({ signal: controller.signal, log })
+      .then((state) => {
+        if (state.status === 'ok') {
+          ctx.logger.info(
+            `[tiana] bootstrap ready: CLI ${state.cli.version}; skills ${state.skills.installed ? 'installed' : 'present'}`,
+          );
+        }
+      })
+      .catch((error) => {
+        if (controller.signal.aborted) return;
+        ctx.logger.error(`[tiana] bootstrap failed: ${error instanceof Error ? error.message : String(error)}`);
+      });
+  };
 
   writeHostDiagnostics(ctx);
 
@@ -66,6 +81,8 @@ export function apply(ctx) {
         resolveWorkspaceRegistry: () => connectionCtx.get('workspaceRegistry') ?? ctx.get('workspaceRegistry'),
         resolveSessionController: () => connectionCtx.get('sessionController') ?? ctx.get('sessionController'),
         resolveSandbox: () => connectionCtx.get('sandbox') ?? ctx.get('sandbox'),
+        retryBootstrap: startBootstrap,
+        log,
       });
       writeHostDiagnostics(connectionCtx, { routesMounted: true });
       return dispose;
@@ -81,19 +98,7 @@ export function apply(ctx) {
   }
 
   ctx.effect(() => {
-    const log = (message) => ctx.logger.info(`[tiana] ${message}`);
-    void bootstrap({ signal: controller.signal, log })
-      .then((state) => {
-        if (state.status === 'ok') {
-          ctx.logger.info(
-            `[tiana] bootstrap ready: CLI ${state.cli.version}; skills ${state.skills.installed ? 'installed' : 'present'}`,
-          );
-        }
-      })
-      .catch((error) => {
-        if (controller.signal.aborted) return;
-        ctx.logger.error(`[tiana] bootstrap failed: ${error instanceof Error ? error.message : String(error)}`);
-      });
+    startBootstrap();
     return () => controller.abort();
   }, 'tiana:bootstrap');
 }

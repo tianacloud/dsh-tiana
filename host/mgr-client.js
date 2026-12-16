@@ -9,7 +9,7 @@
 import { lstat, readFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { join } from 'node:path';
-import { runCommand, tianaCommand } from '../install.js';
+import { resolveTianaEnv, runCommand, tianaCommand } from '../install.js';
 
 export const DEFAULT_API_ORIGIN = 'https://console.tianacloud.com';
 const DEFAULT_TIMEOUT_MS = 30_000;
@@ -107,8 +107,11 @@ export async function refreshCliSession({ signal, run = runCommand } = {}) {
   }
   refreshInFlight = (async () => {
     try {
+      const env = run === runCommand
+        ? await resolveTianaEnv({ env: process.env, signal })
+        : { ...process.env, TIANA_FROM: 'dsh' };
       const result = await run(tianaCommand(), ['status', '--json'], {
-        env: { ...process.env, TIANA_FROM: 'dsh' },
+        env,
         timeoutMs: REFRESH_TIMEOUT_MS,
         signal,
       });
