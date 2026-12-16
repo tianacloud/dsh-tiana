@@ -54,8 +54,8 @@ function writeHostDiagnostics(ctx, extra = {}) {
 export function apply(ctx) {
   const controller = new AbortController();
   const log = (message) => ctx.logger.info(`[tiana] ${message}`);
-  const startBootstrap = () => {
-    void bootstrap({ signal: controller.signal, log })
+  const startBootstrap = ({ registry } = {}) => {
+    void bootstrap({ signal: controller.signal, log, registry })
       .then((state) => {
         if (state.status === 'ok') {
           ctx.logger.info(

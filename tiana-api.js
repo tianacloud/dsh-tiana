@@ -26,6 +26,7 @@ import {
   dshHome,
   getBootstrapSnapshot,
   isTianaOnPath,
+  normalizeRegistryOverride,
   resolveTianaEnv,
   runCommand,
   tianaCommand,
@@ -2285,13 +2286,30 @@ export function registerTianaRoutes(connection, options = {}) {
     return { ok: true, ...getBootstrapSnapshot() };
   });
 
-  add('POST', '/api/tiana/bootstrap/retry', async () => {
-    if (typeof options.retryBootstrap === 'function') {
-      options.retryBootstrap();
-    } else {
-      void bootstrap({ log: options.log }).catch(() => {});
+  register('/api/tiana/bootstrap/retry', ['POST'], async ({ request, query }) => {
+    const bodyResult = await readOptionalJsonBody(request, 4096);
+    if (!bodyResult.ok) {
+      return jsonResponse(400, {
+        ok: false,
+        error: { code: 'INVALID_REGISTRY', message: bodyResult.error },
+      });
     }
-    return { ok: true, ...getBootstrapSnapshot() };
+    const rawRegistry = bodyResult.body !== null && Object.hasOwn(bodyResult.body, 'registry')
+      ? bodyResult.body.registry
+      : (query.has('registry') ? query.get('registry') : undefined);
+    const parsed = normalizeRegistryOverride(rawRegistry);
+    if (!parsed.ok) {
+      return jsonResponse(400, {
+        ok: false,
+        error: { code: 'INVALID_REGISTRY', message: parsed.error },
+      });
+    }
+    if (typeof options.retryBootstrap === 'function') {
+      options.retryBootstrap({ registry: parsed.registry });
+    } else {
+      void bootstrap({ log: options.log, registry: parsed.registry }).catch(() => {});
+    }
+    return jsonResponse(200, { ok: true, ...getBootstrapSnapshot() });
   });
 
   add('GET', '/api/tiana/status', async ({ signal }) => {
@@ -2480,6 +2498,48 @@ export function registerTianaRoutes(connection, options = {}) {
 
 function requestLocale(query, request) {
   return query.get('lang') ?? request.headers.get('accept-language') ?? '';
+}
+
+async function readOptionalJsonBody(request, maxBytes) {
+  const contentLength = Number(request.headers.get('content-length'));
+  if (Number.isFinite(contentLength) && contentLength > maxBytes) {
+    return { ok: false, error: 'Request body is too large.' };
+  }
+  let text = '';
+  if (request.body !== null) {
+    const reader = request.body.getReader();
+    const decoder = new TextDecoder('utf-8');
+    let totalBytes = 0;
+    try {
+      while (true) {
+        const { done, value } = await reader.read();
+        if (done) break;
+        totalBytes += value.byteLength;
+        if (totalBytes > maxBytes) {
+          await reader.cancel().catch(() => {});
+          return { ok: false, error: 'Request body is too large.' };
+        }
+        text += decoder.decode(value, { stream: true });
+      }
+      text += decoder.decode();
+    } catch {
+      return { ok: false, error: 'Failed to read request body.' };
+    }
+  }
+  const trimmed = text.trim();
+  if (trimmed === '') {
+    return { ok: true, body: null };
+  }
+  let parsed;
+  try {
+    parsed = JSON.parse(trimmed);
+  } catch {
+    return { ok: false, error: 'Request body must be valid JSON.' };
+  }
+  if (parsed === null || typeof parsed !== 'object' || Array.isArray(parsed)) {
+    return { ok: false, error: 'Request body must be a JSON object.' };
+  }
+  return { ok: true, body: parsed };
 }
 
 function createFetchHandler(handler) {

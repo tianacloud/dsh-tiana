@@ -6649,7 +6649,12 @@ ${t("console.updatedAtLabel")}：${formatFullTime(item.updated_at)}` }, formatRe
         "bootstrap.status.error": "Failed",
         "bootstrap.detail.missing": "CLI not found, installing",
         "bootstrap.detail.mirror": "Using China mirror for faster download",
-        "bootstrap.detail.version": "Version"
+        "bootstrap.detail.custom": "Using custom registry",
+        "bootstrap.detail.version": "Version",
+        "bootstrap.registryLabel": "Custom registry (optional force override)",
+        "bootstrap.registryPlaceholder": "https://registry.npmmirror.com",
+        "bootstrap.registryHint": "Leave empty for default local registry + China mirror fallback.",
+        "bootstrap.registryInvalid": "Enter a valid http:// or https:// registry URL without spaces or query parameters."
       };
       const zh = {
         ...consoleZh,
@@ -6858,7 +6863,12 @@ ${t("console.updatedAtLabel")}：${formatFullTime(item.updated_at)}` }, formatRe
         "bootstrap.status.error": "失败",
         "bootstrap.detail.missing": "未检测到 CLI，准备安装",
         "bootstrap.detail.mirror": "已回退至中国镜像源加速下载",
-        "bootstrap.detail.version": "版本"
+        "bootstrap.detail.custom": "已使用自定义镜像源",
+        "bootstrap.detail.version": "版本",
+        "bootstrap.registryLabel": "自定义镜像源（可选，强制覆盖）",
+        "bootstrap.registryPlaceholder": "https://registry.npmmirror.com",
+        "bootstrap.registryHint": "留空则默认优先本机镜像源，失败自动回退中国镜像源。",
+        "bootstrap.registryInvalid": "请输入有效的 http:// 或 https:// 镜像源地址（不能包含空格或查询参数）。"
       };
       const ACCENTS = {
         teal: { bg: "linear-gradient(135deg, #0f766e 0%, #14b8a6 100%)" },
@@ -7491,22 +7501,71 @@ ${t("console.updatedAtLabel")}：${formatFullTime(item.updated_at)}` }, formatRe
           ) : null
         );
       }
+      const REGISTRY_FORBIDDEN_CHARS = /[&|<>^%!"'`$;()\\\r\n\t\s]/;
+      function validateCustomRegistryInput(raw) {
+        const trimmed = typeof raw === "string" ? raw.trim() : "";
+        if (trimmed === "") return { ok: true, registry: void 0 };
+        if (trimmed.length > 256 || REGISTRY_FORBIDDEN_CHARS.test(trimmed)) {
+          return { ok: false };
+        }
+        if (trimmed.includes("?") || trimmed.includes("#")) {
+          return { ok: false };
+        }
+        let url;
+        try {
+          url = new URL(trimmed);
+        } catch {
+          return { ok: false };
+        }
+        if (url.protocol !== "http:" && url.protocol !== "https:") return { ok: false };
+        if (url.username !== "" || url.password !== "" || url.search !== "" || url.hash !== "") {
+          return { ok: false };
+        }
+        if (!url.hostname) return { ok: false };
+        const cleanPath = url.pathname.replace(/\/+$/, "");
+        return { ok: true, registry: cleanPath ? `${url.origin}${cleanPath}` : url.origin };
+      }
       function formatBootstrapDetail(t, step) {
         if (!step?.detail) return null;
         if (step.status === "error") return step.detail;
         if (step.detail === "missing") return t("bootstrap.detail.missing");
         if (step.detail === "china-mirror") return t("bootstrap.detail.mirror");
+        if (step.detail.startsWith("custom:")) {
+          return `${t("bootstrap.detail.custom")} ${step.detail.slice("custom:".length)}`;
+        }
         if (/^\d+\.\d+\.\d+/.test(step.detail)) return `${t("bootstrap.detail.version")} ${step.detail}`;
         return step.detail;
       }
       function BootstrapOverlay({ t, state, retrying, onRetry }) {
-        if (!state || state.blocking !== true) return null;
-        const isError = state.phase === "error";
+        const isBlocking = Boolean(state && state.blocking === true);
+        const isError = isBlocking && state.phase === "error";
+        const [registryInput, setRegistryInput] = React.useState(() => state?.customRegistry || "");
+        const [registryError, setRegistryError] = React.useState(null);
+        const wasErrorRef = React.useRef(isError);
+        React.useEffect(() => {
+          if (isError && !wasErrorRef.current) {
+            setRegistryInput(state?.customRegistry || "");
+            setRegistryError(null);
+          }
+          wasErrorRef.current = isError;
+        }, [isError, state?.customRegistry]);
+        if (!isBlocking) return null;
         const steps = Array.isArray(state.steps) && state.steps.length > 0 ? state.steps : [
           { id: "check_cli", status: "pending", detail: null },
           { id: "install_cli", status: "pending", detail: null },
           { id: "install_skills", status: "pending", detail: null }
         ];
+        const handleRetrySubmit = (event) => {
+          event.preventDefault();
+          if (retrying) return;
+          const parsed = validateCustomRegistryInput(registryInput);
+          if (!parsed.ok) {
+            setRegistryError(t("bootstrap.registryInvalid"));
+            return;
+          }
+          setRegistryError(null);
+          onRetry(parsed.registry);
+        };
         return h(
           "div",
           {
@@ -7563,14 +7622,65 @@ ${t("console.updatedAtLabel")}：${formatFullTime(item.updated_at)}` }, formatRe
               { className: "tiana-bootstrap-error-box", role: "alert" },
               h("div", { className: "tiana-bootstrap-error-text" }, state.error || t("bootstrap.errorTitle")),
               h(
-                "button",
+                "form",
                 {
-                  type: "button",
-                  className: "tiana-btn tiana-btn-primary tiana-bootstrap-retry",
-                  onClick: onRetry,
-                  disabled: retrying
+                  className: "tiana-bootstrap-registry-field",
+                  onSubmit: handleRetrySubmit,
+                  noValidate: true
                 },
-                retrying ? t("bootstrap.retrying") : t("bootstrap.retry")
+                h(
+                  "label",
+                  {
+                    htmlFor: "tiana-bootstrap-registry",
+                    className: "tiana-bootstrap-registry-label"
+                  },
+                  t("bootstrap.registryLabel")
+                ),
+                h("input", {
+                  id: "tiana-bootstrap-registry",
+                  type: "url",
+                  className: "tiana-bootstrap-input",
+                  value: registryInput,
+                  placeholder: t("bootstrap.registryPlaceholder"),
+                  disabled: retrying,
+                  autoComplete: "off",
+                  spellCheck: false,
+                  "aria-invalid": registryError ? "true" : void 0,
+                  "aria-describedby": registryError ? "tiana-bootstrap-registry-error" : "tiana-bootstrap-registry-hint",
+                  onChange: (event) => {
+                    setRegistryInput(event.target.value);
+                    if (registryError) setRegistryError(null);
+                  }
+                }),
+                registryError ? h(
+                  "div",
+                  {
+                    id: "tiana-bootstrap-registry-error",
+                    className: "tiana-bootstrap-field-error",
+                    "aria-live": "polite"
+                  },
+                  registryError
+                ) : h(
+                  "div",
+                  {
+                    id: "tiana-bootstrap-registry-hint",
+                    className: "tiana-bootstrap-hint"
+                  },
+                  t("bootstrap.registryHint")
+                ),
+                h(
+                  "div",
+                  { className: "tiana-bootstrap-actions" },
+                  h(
+                    "button",
+                    {
+                      type: "submit",
+                      className: "tiana-btn tiana-btn-primary tiana-bootstrap-retry",
+                      disabled: retrying
+                    },
+                    retrying ? t("bootstrap.retrying") : t("bootstrap.retry")
+                  )
+                )
               )
             ) : null
           )
@@ -10086,11 +10196,17 @@ ${t("console.updatedAtLabel")}：${formatFullTime(item.updated_at)}` }, formatRe
             clearTimeout(timer);
           };
         }, [bootstrapState?.blocking, bootstrapState?.phase, triggerStatusOnce]);
-        const retryBootstrap = React.useCallback(async () => {
+        const retryBootstrap = React.useCallback(async (registry) => {
           if (bootstrapRetrying) return;
           setBootstrapRetrying(true);
           try {
-            const payload = await tianaFetch("/api/tiana/bootstrap/retry", { method: "POST" });
+            const trimmed = typeof registry === "string" ? registry.trim() : "";
+            const requestOptions = trimmed ? {
+              method: "POST",
+              headers: { "content-type": "application/json" },
+              body: JSON.stringify({ registry: trimmed })
+            } : { method: "POST" };
+            const payload = await tianaFetch("/api/tiana/bootstrap/retry", requestOptions);
             if (payload?.blocking === true) {
               wasBlockingRef.current = true;
               setBootstrapState(payload);
@@ -11671,6 +11787,38 @@ ${CONSOLE_CSS}`),
         font-size: 12px; line-height: 18px;
         color: var(--dsw-alias-state-error-primary, #d05b5b);
         word-break: break-word;
+      }
+      .tiana-bootstrap-registry-field {
+        display: flex; flex-direction: column; gap: 6px;
+        padding-top: 8px;
+        border-top: 1px solid color-mix(in srgb, var(--dsw-alias-border-l1) 80%, transparent);
+      }
+      .tiana-bootstrap-registry-label {
+        font-size: 11px; line-height: 16px; font-weight: 500;
+        color: var(--dsw-alias-label-primary);
+      }
+      .tiana-bootstrap-input {
+        width: 100%; box-sizing: border-box; height: 32px; padding: 0 10px;
+        border: 1px solid var(--dsw-alias-border-l1); border-radius: 7px;
+        background: var(--dsw-alias-bg-base);
+        color: var(--dsw-alias-label-primary);
+        font: inherit; font-size: 12px;
+      }
+      .tiana-bootstrap-input::placeholder { color: var(--dsw-alias-label-tertiary, var(--dsw-alias-label-secondary)); }
+      .tiana-bootstrap-input:focus { outline: 0; border-color: var(--dsw-alias-brand-primary); }
+      .tiana-bootstrap-input[aria-invalid="true"] { border-color: var(--dsw-alias-state-error-primary, #d05b5b); }
+      .tiana-bootstrap-input:disabled { opacity: 0.6; cursor: not-allowed; }
+      .tiana-bootstrap-hint {
+        font-size: 11px; line-height: 16px;
+        color: var(--dsw-alias-label-secondary);
+      }
+      .tiana-bootstrap-field-error {
+        font-size: 11px; line-height: 16px;
+        color: var(--dsw-alias-state-error-primary, #d05b5b);
+        word-break: break-word;
+      }
+      .tiana-bootstrap-actions {
+        display: flex; justify-content: flex-end; margin-top: 4px;
       }
       .tiana-bootstrap-retry { align-self: flex-end; }
       .tiana-account-dot {

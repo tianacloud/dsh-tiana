@@ -20,6 +20,8 @@ import { dirname, join } from 'node:path';
 const CLI_PACKAGE = '@tianacloud/cli@latest';
 const SKILLS_PACKAGE = '@tianacloud/agent-skills@latest';
 export const CHINA_MIRROR_REGISTRY = 'https://registry.npmmirror.com';
+const MAX_REGISTRY_URL_LENGTH = 256;
+const REGISTRY_FORBIDDEN_CHARS = /[&|<>^%!"'`$;()\\\r\n\t\s]/;
 const MAX_OUTPUT = 64 * 1024;
 const DEFAULT_TIMEOUT_MS = 5 * 60 * 1000;
 const INSTALL_ATTEMPT_TIMEOUT_MS = 90 * 1000;
@@ -48,6 +50,7 @@ function createInitialSnapshot() {
     cliVersion: null,
     cliBinDir: null,
     registry: null,
+    customRegistry: null,
     error: null,
     steps: [
       { id: 'check_cli', status: 'pending', detail: null },
@@ -322,17 +325,70 @@ export function isTianaOnPath(env = process.env, platform = process.platform) {
 }
 
 /**
+ * Strictly validate and canonicalize an optional custom npm registry override.
+ * @param {unknown} raw - user-supplied registry URL.
+ * @returns {{ ok: true, registry: string | undefined } | { ok: false, error: string }}
+ */
+export function normalizeRegistryOverride(raw) {
+  if (raw === undefined || raw === null) {
+    return { ok: true, registry: undefined };
+  }
+  if (typeof raw !== 'string') {
+    return { ok: false, error: 'Registry URL must be a string.' };
+  }
+  const trimmed = raw.trim();
+  if (trimmed === '') {
+    return { ok: true, registry: undefined };
+  }
+  if (trimmed.length > MAX_REGISTRY_URL_LENGTH) {
+    return { ok: false, error: `Registry URL must be at most ${MAX_REGISTRY_URL_LENGTH} characters.` };
+  }
+  if (REGISTRY_FORBIDDEN_CHARS.test(trimmed)) {
+    return { ok: false, error: 'Registry URL contains invalid whitespace or shell characters.' };
+  }
+  if (trimmed.includes('?') || trimmed.includes('#')) {
+    return { ok: false, error: 'Registry URL must not include query parameters or fragments.' };
+  }
+  let url;
+  try {
+    url = new URL(trimmed);
+  } catch {
+    return { ok: false, error: 'Registry URL must be a valid http:// or https:// URL.' };
+  }
+  if (url.protocol !== 'http:' && url.protocol !== 'https:') {
+    return { ok: false, error: 'Registry URL must use http:// or https://.' };
+  }
+  if (url.username !== '' || url.password !== '') {
+    return { ok: false, error: 'Registry URL must not include credentials.' };
+  }
+  if (url.search !== '' || url.hash !== '') {
+    return { ok: false, error: 'Registry URL must not include query parameters or fragments.' };
+  }
+  if (url.hostname.length === 0) {
+    return { ok: false, error: 'Registry URL must include a hostname.' };
+  }
+  const cleanPath = url.pathname.replace(/\/+$/, '');
+  const normalized = cleanPath ? `${url.origin}${cleanPath}` : url.origin;
+  return { ok: true, registry: normalized };
+}
+
+/**
  * Install or refresh the CLI and DSH-only official skills to latest.
  * @param {object} [options] - bootstrap options.
  * @param {NodeJS.ProcessEnv} [options.env] - environment to read.
  * @param {(message: string) => void} [options.log] - progress sink.
  * @param {typeof runCommand} [options.run] - command runner, injectable for tests.
  * @param {AbortSignal} [options.signal] - cancellation.
+ * @param {string} [options.registry] - optional forced npm registry URL override.
  * @returns {Promise<object>} the final state record.
  */
 export async function bootstrap(options = {}) {
+  const parsed = normalizeRegistryOverride(options.registry);
+  if (!parsed.ok) {
+    throw Object.assign(new Error(parsed.error), { code: 'INVALID_REGISTRY' });
+  }
   if (running !== undefined) return running;
-  running = runBootstrap(options).finally(() => {
+  running = runBootstrap({ ...options, registry: parsed.registry }).finally(() => {
     running = undefined;
   });
   return running;
@@ -344,7 +400,12 @@ function setStep(id, status, detail = null) {
   ));
 }
 
-async function runBootstrap({ env = process.env, log = () => {}, run = runCommand, signal } = {}) {
+async function runBootstrap({ env = process.env, log = () => {}, run = runCommand, signal, registry } = {}) {
+  const parsedRegistry = normalizeRegistryOverride(registry);
+  if (!parsedRegistry.ok) {
+    throw Object.assign(new Error(parsedRegistry.error), { code: 'INVALID_REGISTRY' });
+  }
+  const forcedRegistry = parsedRegistry.registry;
   const home = dshHome(env);
   const skillsDir = skillsDirectory(env);
   const startedAt = new Date().toISOString();
@@ -367,7 +428,8 @@ async function runBootstrap({ env = process.env, log = () => {}, run = runComman
     finishedAt: null,
     cliVersion: wasReady ? currentSnapshot.cliVersion : null,
     cliBinDir: wasReady ? currentSnapshot.cliBinDir : null,
-    registry: null,
+    registry: forcedRegistry ? 'custom' : null,
+    customRegistry: forcedRegistry ?? null,
     error: null,
     steps: [
       { id: 'check_cli', status: 'running', detail: null },
@@ -381,6 +443,7 @@ async function runBootstrap({ env = process.env, log = () => {}, run = runComman
     startedAt,
     dshHome: home,
     skillsDir,
+    ...(forcedRegistry ? { customRegistry: forcedRegistry } : {}),
     cli: {},
     skills: { names: SKILL_NAMES },
   };
@@ -408,12 +471,12 @@ async function runBootstrap({ env = process.env, log = () => {}, run = runComman
     }
 
     throwIfAborted(signal);
-    setStep('install_cli', 'running', null);
+    setStep('install_cli', 'running', forcedRegistry ? `custom:${forcedRegistry}` : null);
     log('Installing or updating the Tiana CLI to npm latest');
     const cliInstall = await installCli(env, run, log, signal, () => {
       setStep('install_cli', 'running', 'china-mirror');
       currentSnapshot.registry = 'china-mirror';
-    }, initialPrefix);
+    }, initialPrefix, forcedRegistry);
     if (cliInstall.registry) currentSnapshot.registry = cliInstall.registry;
 
     const refreshed = await resolveTianaEnvWithPrefix({ env, run, signal, forceRefresh: true });
@@ -425,6 +488,7 @@ async function runBootstrap({ env = process.env, log = () => {}, run = runComman
     state.cli.upgraded = before !== undefined;
     state.cli.binDir = resolvedBinDir;
     state.cli.registry = cliInstall.registry;
+    if (cliInstall.customRegistry) state.cli.customRegistry = cliInstall.customRegistry;
 
     const after = await readCliVersion(tianaEnv, run, signal);
     if (after === undefined) {
@@ -439,12 +503,12 @@ async function runBootstrap({ env = process.env, log = () => {}, run = runComman
     resolveCliReady();
 
     throwIfAborted(signal);
-    setStep('install_skills', 'running', null);
+    setStep('install_skills', 'running', forcedRegistry ? `custom:${forcedRegistry}` : null);
     log(`Installing or updating Tiana skills to npm latest in ${skillsDir}`);
     const skillsInstall = await installSkills(tianaEnv, skillsDir, run, log, signal, () => {
       setStep('install_skills', 'running', 'china-mirror');
       currentSnapshot.registry = 'china-mirror';
-    });
+    }, forcedRegistry);
     if (!currentSnapshot.registry && skillsInstall.registry) {
       currentSnapshot.registry = skillsInstall.registry;
     }
@@ -453,6 +517,7 @@ async function runBootstrap({ env = process.env, log = () => {}, run = runComman
     }
     state.skills.installed = true;
     state.skills.registry = skillsInstall.registry;
+    if (skillsInstall.customRegistry) state.skills.customRegistry = skillsInstall.customRegistry;
     setStep('install_skills', 'done', null);
 
     const finishedAt = new Date().toISOString();
@@ -505,7 +570,7 @@ async function readCliVersion(env, run, signal) {
   }
 }
 
-async function installCli(env, run, log, signal, onRegistryFallback, resolvedPrefix) {
+async function installCli(env, run, log, signal, onRegistryFallback, resolvedPrefix, forcedRegistry) {
   const npmPrefix = resolvedPrefix ?? await resolveNpmGlobalPrefix({ env, run, signal });
   const npmWritable = process.platform === 'win32'
     ? true
@@ -519,6 +584,7 @@ async function installCli(env, run, log, signal, onRegistryFallback, resolvedPre
     command: commandName('npm'),
     localArgs: ['install', '-g', CLI_PACKAGE],
     mirrorArgs: ['install', '-g', CLI_PACKAGE, `--registry=${CHINA_MIRROR_REGISTRY}`],
+    forcedArgs: (reg) => ['install', '-g', CLI_PACKAGE, `--registry=${reg}`],
     env,
   };
   const pnpmManager = pnpmHome !== undefined
@@ -526,6 +592,7 @@ async function installCli(env, run, log, signal, onRegistryFallback, resolvedPre
         command: commandName('pnpm'),
         localArgs: ['add', '-g', CLI_PACKAGE],
         mirrorArgs: ['add', '-g', CLI_PACKAGE, `--registry=${CHINA_MIRROR_REGISTRY}`],
+        forcedArgs: (reg) => ['add', '-g', CLI_PACKAGE, `--registry=${reg}`],
         env: { ...env, PNPM_HOME: pnpmHome },
       }
     : null;
@@ -547,21 +614,24 @@ async function installCli(env, run, log, signal, onRegistryFallback, resolvedPre
     signal,
     onRegistryFallback,
     'No package manager was available to install the Tiana CLI',
+    forcedRegistry,
   );
 }
 
-async function installSkills(env, skillsDir, run, log, signal, onRegistryFallback) {
+async function installSkills(env, skillsDir, run, log, signal, onRegistryFallback, forcedRegistry) {
   const managers = [
     {
       command: commandName('npx'),
       localArgs: ['--yes', SKILLS_PACKAGE, 'install', '--dir', skillsDir],
       mirrorArgs: ['--yes', `--registry=${CHINA_MIRROR_REGISTRY}`, SKILLS_PACKAGE, 'install', '--dir', skillsDir],
+      forcedArgs: (reg) => ['--yes', `--registry=${reg}`, SKILLS_PACKAGE, 'install', '--dir', skillsDir],
       env,
     },
     {
       command: commandName('pnpm'),
       localArgs: ['dlx', SKILLS_PACKAGE, 'install', '--dir', skillsDir],
       mirrorArgs: ['dlx', SKILLS_PACKAGE, 'install', '--dir', skillsDir],
+      forcedArgs: () => ['dlx', SKILLS_PACKAGE, 'install', '--dir', skillsDir],
       env,
     },
   ];
@@ -573,11 +643,50 @@ async function installSkills(env, skillsDir, run, log, signal, onRegistryFallbac
     signal,
     onRegistryFallback,
     'No installer was available to install the Tiana skills',
+    forcedRegistry,
   );
 }
 
-async function runRegistryInstall(managers, run, log, signal, onRegistryFallback, fallbackErrorMessage) {
+async function runRegistryInstall(
+  managers,
+  run,
+  log,
+  signal,
+  onRegistryFallback,
+  fallbackErrorMessage,
+  forcedRegistry,
+) {
   let lastError;
+  if (forcedRegistry !== undefined) {
+    for (const manager of managers) {
+      throwIfAborted(signal);
+      const args = manager.forcedArgs(forcedRegistry);
+      const forcedEnv = withRegistryTimeoutEnv(
+        setEnvCaseInsensitive(manager.env, 'npm_config_registry', forcedRegistry),
+      );
+      try {
+        log(`Running with custom registry: ${manager.command} ${args.join(' ')}`);
+        const result = await run(manager.command, args, {
+          env: forcedEnv,
+          timeoutMs: INSTALL_ATTEMPT_TIMEOUT_MS,
+          signal,
+        });
+        if (result.code === 0) {
+          return { registry: 'custom', customRegistry: forcedRegistry };
+        }
+        lastError = new Error(`${manager.command} exited with ${result.code}: ${lastOutput(result)}`);
+        log(lastError.message);
+      } catch (error) {
+        if (error?.code === 'ABORTED') throw error;
+        lastError = error;
+        if (error?.code !== 'ENOENT' && error?.code !== 'EACCES') {
+          log(error instanceof Error ? error.message : String(error));
+        }
+      }
+    }
+    throw lastError ?? new Error(fallbackErrorMessage);
+  }
+
   for (const manager of managers) {
     throwIfAborted(signal);
     const localEnv = withRegistryTimeoutEnv(manager.env);
@@ -664,6 +773,18 @@ function getEnvCaseInsensitive(env, name) {
     if (key.toLowerCase() === lower) return env[key];
   }
   return undefined;
+}
+
+function setEnvCaseInsensitive(env, name, value) {
+  const next = { ...env };
+  const lower = name.toLowerCase();
+  for (const key of Object.keys(next)) {
+    if (key.toLowerCase() === lower && key !== name) {
+      delete next[key];
+    }
+  }
+  next[name] = value;
+  return next;
 }
 
 function getPathKey(env) {

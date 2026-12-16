@@ -226,6 +226,94 @@ test('bootstrap error overlay shows error details and retries via POST /api/tian
   assert.ok(calls.includes('GET /api/tiana/status'));
 });
 
+test('bootstrap error overlay validates custom registry client-side and retries with forced registry override', async (t) => {
+  const forcedRegistry = 'https://mirrors.cloud.tencent.com/npm';
+  let state = {
+    ok: true,
+    phase: 'error',
+    blocking: true,
+    ready: false,
+    customRegistry: null,
+    error: 'npm exited with 1: ETIMEDOUT',
+    steps: [
+      { id: 'check_cli', status: 'done', detail: 'missing' },
+      { id: 'install_cli', status: 'error', detail: 'npm exited with 1: ETIMEDOUT' },
+      { id: 'install_skills', status: 'pending', detail: null },
+    ],
+  };
+
+  let retryPayloads = [];
+  let releaseReady = null;
+  const readyGate = new Promise((r) => { releaseReady = r; });
+
+  const { page, calls } = await setup(t, async (url, route) => {
+    if (url.pathname === '/api/tiana/bootstrap') return state;
+    if (url.pathname === '/api/tiana/bootstrap/retry' && route.request().method() === 'POST') {
+      const body = route.request().postDataJSON();
+      retryPayloads.push(body);
+      state = {
+        ok: true,
+        phase: 'running',
+        blocking: true,
+        ready: false,
+        registry: 'custom',
+        customRegistry: body.registry,
+        error: null,
+        steps: [
+          { id: 'check_cli', status: 'done', detail: 'missing' },
+          { id: 'install_cli', status: 'running', detail: `custom:${body.registry}` },
+          { id: 'install_skills', status: 'pending', detail: null },
+        ],
+      };
+      void readyGate.then(() => {
+        state = {
+          ok: true,
+          phase: 'ready',
+          blocking: false,
+          ready: true,
+          cliVersion: '1.0.35',
+          registry: 'custom',
+          customRegistry: body.registry,
+          error: null,
+          steps: [
+            { id: 'check_cli', status: 'done', detail: 'missing' },
+            { id: 'install_cli', status: 'done', detail: '1.0.35' },
+            { id: 'install_skills', status: 'done', detail: null },
+          ],
+        };
+      });
+      return state;
+    }
+    if (url.pathname === '/api/tiana/status') {
+      return { ok: true, loggedIn: true, error: null };
+    }
+  });
+
+  await page.goto(origin);
+  await page.getByText('初始化失败').waitFor();
+
+  const registryInput = page.locator('#tiana-bootstrap-registry');
+  await registryInput.waitFor({ state: 'visible' });
+  const retryButton = page.getByRole('button', { name: '重试初始化' });
+
+  // Client-side validation rejects invalid URL without calling retry endpoint
+  await registryInput.fill('ftp://invalid.example.com?foo=bar');
+  await retryButton.click();
+  await page.getByText('请输入有效的 http:// 或 https:// 镜像源地址（不能包含空格或查询参数）。').waitFor();
+  assert.equal(calls.filter((c) => c === 'POST /api/tiana/bootstrap/retry').length, 0);
+
+  // Valid custom registry (with trailing slash) is normalized and sent in POST body
+  await registryInput.fill(`${forcedRegistry}/`);
+  await retryButton.click();
+
+  await page.getByText(`已使用自定义镜像源 ${forcedRegistry}`).waitFor();
+  assert.deepEqual(retryPayloads, [{ registry: forcedRegistry }]);
+
+  releaseReady();
+  await page.locator('.tiana-bootstrap-mask').waitFor({ state: 'hidden' });
+  await page.getByText('已连接 Tiana', { exact: true }).waitFor();
+});
+
 test('AccountBadge shows starting state and inline error when login/start fails on templates tab', async (t) => {
   let releaseLogin = null;
   const loginGate = new Promise((r) => { releaseLogin = r; });

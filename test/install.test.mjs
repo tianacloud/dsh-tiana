@@ -10,6 +10,7 @@ import {
   CHINA_MIRROR_REGISTRY,
   getBootstrapSnapshot,
   isTianaOnPath,
+  normalizeRegistryOverride,
   npmGlobalBinDir,
   resetBootstrapStateForTests,
   resolveNpmGlobalPrefix,
@@ -532,4 +533,242 @@ test('bootstrap Fetch routes expose snapshot and trigger non-blocking retry', as
   const retryBody = await retryRes.json();
   assert.equal(retryBody.ok, true);
   assert.equal(retried, 1);
+});
+
+test('normalizeRegistryOverride accepts canonical http(s) registries and rejects unsafe inputs', () => {
+  assert.deepEqual(normalizeRegistryOverride(undefined), { ok: true, registry: undefined });
+  assert.deepEqual(normalizeRegistryOverride(null), { ok: true, registry: undefined });
+  assert.deepEqual(normalizeRegistryOverride(''), { ok: true, registry: undefined });
+  assert.deepEqual(normalizeRegistryOverride('   '), { ok: true, registry: undefined });
+
+  assert.deepEqual(
+    normalizeRegistryOverride('https://registry.npmmirror.com/'),
+    { ok: true, registry: 'https://registry.npmmirror.com' },
+  );
+  assert.deepEqual(
+    normalizeRegistryOverride('  https://mirrors.cloud.tencent.com/npm///  '),
+    { ok: true, registry: 'https://mirrors.cloud.tencent.com/npm' },
+  );
+  assert.deepEqual(
+    normalizeRegistryOverride('http://127.0.0.1:4873/'),
+    { ok: true, registry: 'http://127.0.0.1:4873' },
+  );
+  assert.deepEqual(
+    normalizeRegistryOverride('https://npm.internal.example:8443/repository/npm-group/'),
+    { ok: true, registry: 'https://npm.internal.example:8443/repository/npm-group' },
+  );
+
+  const invalidCases = [
+    123,
+    {},
+    'not-a-url',
+    'file:///tmp/registry',
+    'ftp://registry.example.com',
+    'https://user:pass@registry.example.com',
+    'https://registry.example.com?foo=bar',
+    'https://registry.example.com/?',
+    'https://registry.example.com#section',
+    'https://registry.example.com/#',
+    'https://registry.example.com/npm --other',
+    'https://registry.example.com/npm&whoami',
+    'https://registry.example.com/npm|cat',
+    'https://registry.example.com/npm;ls',
+    'https://registry.example.com/npm^dir',
+    'https://registry.example.com/npm%PATH%',
+    'https://registry.example.com/npm$(id)',
+    `https://registry.example.com/${'a'.repeat(250)}`,
+  ];
+  for (const input of invalidCases) {
+    const parsed = normalizeRegistryOverride(input);
+    assert.equal(parsed.ok, false, `expected invalid registry for ${JSON.stringify(input)}`);
+    assert.equal(typeof parsed.error, 'string');
+    assert.ok(parsed.error.length > 0);
+  }
+});
+
+test('bootstrap with custom registry force-overrides CLI and skills without fallback and records custom detail', async (t) => {
+  resetBootstrapStateForTests();
+  const { dir, env } = await makeHome();
+  const prefix = join(dir, 'npm-global');
+  await mkdir(join(prefix, 'bin'), { recursive: true });
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const forced = 'https://mirrors.cloud.tencent.com/npm';
+  const snapshots = [];
+  const { run, calls } = makeRunner({
+    cliInitially: false,
+    npmPrefix: prefix,
+    onCall: ({ command, args }) => {
+      if ((command.endsWith('npm') && args[0] === 'install') || command.endsWith('npx')) {
+        snapshots.push({ command, snapshot: getBootstrapSnapshot() });
+      }
+    },
+  });
+
+  const state = await bootstrap({
+    env: { ...env, NPM_CONFIG_REGISTRY: 'https://registry.npmjs.org' },
+    run,
+    log: () => {},
+    registry: `${forced}/`,
+  });
+
+  assert.equal(state.status, 'ok');
+  assert.equal(state.customRegistry, forced);
+  assert.equal(state.cli.registry, 'custom');
+  assert.equal(state.cli.customRegistry, forced);
+  assert.equal(state.skills.registry, 'custom');
+  assert.equal(state.skills.customRegistry, forced);
+
+  const npmCalls = calls.filter((call) => call.command.endsWith('npm') && call.args[0] === 'install');
+  assert.equal(npmCalls.length, 1, 'forced registry runs a single npm pass');
+  assert.ok(npmCalls[0].args.includes(`--registry=${forced}`));
+  assert.equal(npmCalls[0].env.npm_config_registry, forced);
+  assert.equal(npmCalls[0].env.NPM_CONFIG_REGISTRY, undefined);
+
+  const npxCalls = calls.filter((call) => call.command.endsWith('npx'));
+  assert.equal(npxCalls.length, 1, 'forced registry runs a single npx pass');
+  assert.ok(npxCalls[0].args.includes(`--registry=${forced}`));
+  assert.equal(npxCalls[0].env.npm_config_registry, forced);
+
+  const cliSnap = snapshots.find((entry) => entry.command.endsWith('npm'))?.snapshot;
+  assert.ok(cliSnap);
+  assert.equal(cliSnap.registry, 'custom');
+  assert.equal(cliSnap.customRegistry, forced);
+  assert.equal(cliSnap.steps.find((s) => s.id === 'install_cli')?.detail, `custom:${forced}`);
+
+  const skillsSnap = snapshots.find((entry) => entry.command.endsWith('npx'))?.snapshot;
+  assert.ok(skillsSnap);
+  assert.equal(skillsSnap.steps.find((s) => s.id === 'install_skills')?.detail, `custom:${forced}`);
+
+  const persisted = JSON.parse(await readFile(join(dir, 'tiana-plugin', 'install-state.json'), 'utf8'));
+  assert.equal(persisted.customRegistry, forced);
+  assert.equal(persisted.cli.customRegistry, forced);
+  assert.equal(persisted.skills.customRegistry, forced);
+});
+
+test('bootstrap with failing custom registry does not fall back to local or China mirror and preserves customRegistry', async (t) => {
+  resetBootstrapStateForTests();
+  const { dir, env } = await makeHome();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const forced = 'https://mirrors.cloud.tencent.com/npm';
+  const { run, calls } = makeRunner({ cliInitially: false, installCli: false });
+
+  await assert.rejects(
+    () => bootstrap({ env, run, log: () => {}, registry: forced }),
+    /exited with 1/,
+  );
+
+  const npmCalls = calls.filter((call) => call.command.endsWith('npm') && call.args[0] === 'install');
+  assert.equal(npmCalls.length, 1, 'must not fall back to local or China mirror');
+  assert.ok(npmCalls[0].args.includes(`--registry=${forced}`));
+  assert.equal(
+    calls.some((call) => call.args.some((arg) => arg.includes(CHINA_MIRROR_REGISTRY))),
+    false,
+    'must never invoke China mirror when custom registry is forced',
+  );
+
+  const errorSnapshot = getBootstrapSnapshot();
+  assert.equal(errorSnapshot.phase, 'error');
+  assert.equal(errorSnapshot.registry, 'custom');
+  assert.equal(errorSnapshot.customRegistry, forced);
+
+  await assert.rejects(
+    () => bootstrap({ env, run, log: () => {}, registry: 'https://bad.example/?q=1' }),
+    (error) => error?.code === 'INVALID_REGISTRY',
+  );
+});
+
+test('bootstrap with custom registry uses npm_config_registry env without --registry flag on pnpm dlx', async (t) => {
+  resetBootstrapStateForTests();
+  const { dir, env } = await makeHome();
+  t.after(() => rm(dir, { recursive: true, force: true }));
+
+  const forced = 'https://mirrors.cloud.tencent.com/npm';
+  const calls = [];
+  let cliPresent = false;
+  const run = async (command, args, runOptions = {}) => {
+    calls.push({ command, args, env: runOptions.env });
+    if (command.endsWith('npm') && args[0] === 'prefix') return { code: 1, stdout: '', stderr: '' };
+    if (command.endsWith('tiana') && args[0] === 'version') {
+      if (!cliPresent) throw Object.assign(new Error('ENOENT'), { code: 'ENOENT' });
+      return { code: 0, stdout: 'tiana 1.0.35\n', stderr: '' };
+    }
+    if (command.endsWith('npm') && args[0] === 'install') {
+      cliPresent = true;
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    if (command.endsWith('npx')) {
+      throw Object.assign(new Error('spawn npx ENOENT'), { code: 'ENOENT' });
+    }
+    if (command.endsWith('pnpm') && args[0] === 'dlx') {
+      await createSkills(runOptions.env.DSH_HOME);
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    throw new Error(`unexpected: ${command} ${args.join(' ')}`);
+  };
+
+  const state = await bootstrap({ env, run, log: () => {}, registry: forced });
+  assert.equal(state.status, 'ok');
+  const dlxCall = calls.find((call) => call.command.endsWith('pnpm') && call.args[0] === 'dlx');
+  assert.ok(dlxCall);
+  assert.equal(dlxCall.args.some((arg) => arg.startsWith('--registry=')), false, 'pnpm dlx must not receive --registry flag');
+  assert.equal(dlxCall.env.npm_config_registry, forced);
+});
+
+test('POST /api/tiana/bootstrap/retry validates registry override and forwards normalized value', async (t) => {
+  resetBootstrapStateForTests();
+  const routes = new Map();
+  const connection = {
+    fetch: {
+      register(route) {
+        routes.set(route.path, route);
+        return async () => { routes.delete(route.path); };
+      },
+    },
+  };
+  const retryCalls = [];
+  const dispose = registerTianaRoutes(connection, {
+    retryBootstrap: (opts) => { retryCalls.push(opts); },
+  });
+  t.after(dispose);
+
+  const route = routes.get('/api/tiana/bootstrap/retry');
+
+  const validRes = await route.fetch(new Request('http://dsh.internal/api/tiana/bootstrap/retry', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ registry: 'https://mirrors.cloud.tencent.com/npm/' }),
+  }));
+  assert.equal(validRes.status, 200);
+  const validBody = await validRes.json();
+  assert.equal(validBody.ok, true);
+  assert.deepEqual(retryCalls, [{ registry: 'https://mirrors.cloud.tencent.com/npm' }]);
+
+  const queryRes = await route.fetch(new Request(
+    'http://dsh.internal/api/tiana/bootstrap/retry?registry=http://127.0.0.1:4873/',
+    { method: 'POST' },
+  ));
+  assert.equal(queryRes.status, 200);
+  assert.deepEqual(retryCalls[1], { registry: 'http://127.0.0.1:4873' });
+
+  const invalidRes = await route.fetch(new Request('http://dsh.internal/api/tiana/bootstrap/retry', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: JSON.stringify({ registry: 'https://bad.example/npm&whoami' }),
+  }));
+  assert.equal(invalidRes.status, 400);
+  const invalidBody = await invalidRes.json();
+  assert.equal(invalidBody.ok, false);
+  assert.equal(invalidBody.error?.code, 'INVALID_REGISTRY');
+  assert.equal(retryCalls.length, 2, 'invalid registry must not invoke retryBootstrap');
+
+  const badJsonRes = await route.fetch(new Request('http://dsh.internal/api/tiana/bootstrap/retry', {
+    method: 'POST',
+    headers: { 'content-type': 'application/json' },
+    body: '{bad-json',
+  }));
+  assert.equal(badJsonRes.status, 400);
+  assert.equal((await badJsonRes.json()).error?.code, 'INVALID_REGISTRY');
+  assert.equal(retryCalls.length, 2);
 });
