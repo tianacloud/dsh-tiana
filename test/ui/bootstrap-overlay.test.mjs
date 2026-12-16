@@ -228,16 +228,17 @@ test('bootstrap error overlay shows error details and retries via POST /api/tian
 
 test('bootstrap error overlay validates custom registry client-side and retries with forced registry override', async (t) => {
   const forcedRegistry = 'https://mirrors.cloud.tencent.com/npm';
+  const longError = Array.from({ length: 12 }, (_, idx) => `npm error line ${idx + 1}: ETIMEDOUT connecting to registry`).join('\n');
   let state = {
     ok: true,
     phase: 'error',
     blocking: true,
     ready: false,
     customRegistry: null,
-    error: 'npm exited with 1: ETIMEDOUT',
+    error: longError,
     steps: [
       { id: 'check_cli', status: 'done', detail: 'missing' },
-      { id: 'install_cli', status: 'error', detail: 'npm exited with 1: ETIMEDOUT' },
+      { id: 'install_cli', status: 'error', detail: longError },
       { id: 'install_skills', status: 'pending', detail: null },
     ],
   };
@@ -291,6 +292,15 @@ test('bootstrap error overlay validates custom registry client-side and retries 
 
   await page.goto(origin);
   await page.getByText('初始化失败').waitFor();
+
+  const errorMetrics = await page.locator('.tiana-bootstrap-error-text').evaluate((el) => ({
+    clientHeight: el.clientHeight,
+    scrollHeight: el.scrollHeight,
+    overflowY: getComputedStyle(el).overflowY,
+  }));
+  assert.equal(errorMetrics.overflowY, 'auto');
+  assert.ok(errorMetrics.clientHeight <= 96, `expected fixed error height <= 96, got ${errorMetrics.clientHeight}`);
+  assert.ok(errorMetrics.scrollHeight > errorMetrics.clientHeight, 'expected long error text to scroll');
 
   const registryInput = page.locator('#tiana-bootstrap-registry');
   await registryInput.waitFor({ state: 'visible' });

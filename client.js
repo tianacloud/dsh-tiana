@@ -11713,7 +11713,8 @@ ${CONSOLE_CSS}`),
         backdrop-filter: blur(4px);
       }
       .tiana-bootstrap-card {
-        width: calc(100% - 32px); max-width: 440px; padding: 24px;
+        width: calc(100% - 32px); max-width: 440px; max-height: calc(100% - 32px); padding: 24px;
+        overflow-y: auto;
         border: 1px solid var(--dsw-alias-border-l1); border-radius: 14px;
         background: var(--dsw-alias-bg-layer-1);
         box-shadow: 0 18px 48px rgba(0, 0, 0, 0.22);
@@ -11784,9 +11785,18 @@ ${CONSOLE_CSS}`),
         background: color-mix(in srgb, var(--dsw-alias-state-error-primary, #d05b5b) 8%, transparent);
       }
       .tiana-bootstrap-error-text {
-        font-size: 12px; line-height: 18px;
+        height: 96px;
+        overflow-y: auto;
+        padding: 8px 10px;
+        border-radius: 7px;
+        border: 1px solid color-mix(in srgb, var(--dsw-alias-state-error-primary, #d05b5b) 24%, transparent);
+        background: color-mix(in srgb, var(--dsw-alias-bg-base) 70%, transparent);
+        font-family: ui-monospace, SFMono-Regular, Menlo, Monaco, Consolas, monospace;
+        font-size: 11px; line-height: 16px;
+        white-space: pre-wrap;
         color: var(--dsw-alias-state-error-primary, #d05b5b);
         word-break: break-word;
+        scrollbar-width: thin;
       }
       .tiana-bootstrap-registry-field {
         display: flex; flex-direction: column; gap: 6px;
