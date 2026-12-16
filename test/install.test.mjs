@@ -8,13 +8,18 @@ import { test } from 'node:test';
 import {
   bootstrap,
   CHINA_MIRROR_REGISTRY,
+  decodeProcessOutput,
   getBootstrapSnapshot,
   isTianaOnPath,
   normalizeRegistryOverride,
   npmGlobalBinDir,
+  pluginCliBinDir,
+  pluginCliDir,
   resetBootstrapStateForTests,
+  resolveBundledPnpm,
   resolveNpmGlobalPrefix,
   resolveTianaEnv,
+  runCommand,
   SKILL_NAMES,
   waitForCliReady,
 } from '../install.js';
@@ -771,4 +776,355 @@ test('POST /api/tiana/bootstrap/retry validates registry override and forwards n
   assert.equal(badJsonRes.status, 400);
   assert.equal((await badJsonRes.json()).error?.code, 'INVALID_REGISTRY');
   assert.equal(retryCalls.length, 2);
+});
+
+test('decodeProcessOutput preserves UTF-8 and decodes GBK/CP936 Chinese output without mojibake', async () => {
+  assert.equal(decodeProcessOutput(null), '');
+  assert.equal(decodeProcessOutput(Buffer.alloc(0)), '');
+
+  const utf8Text = '错误：无法连接镜像源 🌱';
+  assert.equal(decodeProcessOutput(Buffer.from(utf8Text, 'utf8')), utf8Text);
+
+  // GBK/CP936 bytes for "'npm' 不是内部或外部命令"
+  const gbkBytes = Buffer.from([
+    0x27, 0x6e, 0x70, 0x6d, 0x27, 0x20,
+    0xb2, 0xbb, 0xca, 0xc7, 0xc4, 0xda, 0xb2, 0xbf,
+    0xbb, 0xf2, 0xcd, 0xe2, 0xb2, 0xbf, 0xc3, 0xfc, 0xc1, 0xee,
+  ]);
+  const decoded = decodeProcessOutput(gbkBytes);
+  assert.equal(decoded, "'npm' 不是内部或外部命令");
+  assert.equal(decoded.includes('\uFFFD'), false);
+
+  const cmdResult = await runCommand(
+    process.execPath,
+    ['-e', `const b=Buffer.from(${JSON.stringify([...gbkBytes])}); process.stderr.write(b); process.stdout.write(b);`],
+    { shell: false },
+  );
+  assert.equal(cmdResult.code, 0);
+  assert.equal(cmdResult.stderr, "'npm' 不是内部或外部命令");
+  assert.equal(cmdResult.stdout, "'npm' 不是内部或外部命令");
+
+  // Truncated >64KiB multibyte UTF-8 tail must remain readable UTF-8 instead of mis-decoding as GB18030
+  const largeUtf8 = await runCommand(
+    process.execPath,
+    ['-e', "process.stderr.write('中文测试🌱'.repeat(8000));"],
+    { shell: false },
+  );
+  assert.equal(largeUtf8.code, 0);
+  assert.equal(largeUtf8.stderr.includes('\uFFFD'), false);
+  assert.ok(largeUtf8.stderr.endsWith('中文测试🌱'));
+});
+
+test('resolveBundledPnpm discovers bundled pnpm.mjs and runtime bin from env, argv, and resourcesPath', async (t) => {
+  const root = await mkdtemp(join(tmpdir(), 'tiana-bundled-pnpm-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const runtimeDir = join(root, 'resources', 'runtime');
+  const primaryRuntime = join(runtimeDir, 'primary-runtime');
+  const pnpmMjs = join(primaryRuntime, 'dependencies', 'pnpm', 'bin', 'pnpm.mjs');
+  const runtimeBin = join(runtimeDir, 'bin');
+  await mkdir(join(primaryRuntime, 'dependencies', 'pnpm', 'bin'), { recursive: true });
+  await mkdir(runtimeBin, { recursive: true });
+  await writeFile(pnpmMjs, '// bundled pnpm\n', 'utf8');
+
+  const fromEnv = resolveBundledPnpm({
+    env: { DSH_PRIMARY_RUNTIME: primaryRuntime },
+    argv: [process.execPath],
+    execPath: '/opt/dsh/DeepSeek Harness',
+    resourcesPath: undefined,
+  });
+  assert.deepEqual(fromEnv, {
+    execPath: '/opt/dsh/DeepSeek Harness',
+    pnpmMjs,
+    runtimeBin,
+  });
+
+  const fromArgv = resolveBundledPnpm({
+    env: {},
+    argv: [process.execPath, 'host.js', 'a', 'b', 'c', pnpmMjs, runtimeBin],
+    execPath: '/opt/dsh/DeepSeek Harness',
+    resourcesPath: undefined,
+  });
+  assert.deepEqual(fromArgv, {
+    execPath: '/opt/dsh/DeepSeek Harness',
+    pnpmMjs,
+    runtimeBin,
+  });
+
+  const fromResources = resolveBundledPnpm({
+    env: {},
+    argv: [process.execPath],
+    execPath: '/opt/dsh/DeepSeek Harness',
+    resourcesPath: join(root, 'resources'),
+  });
+  assert.deepEqual(fromResources, {
+    execPath: '/opt/dsh/DeepSeek Harness',
+    pnpmMjs,
+    runtimeBin,
+  });
+
+  const absent = resolveBundledPnpm({
+    env: { DSH_PRIMARY_RUNTIME: join(root, 'missing-runtime') },
+    argv: [process.execPath],
+    execPath: '/opt/dsh/DeepSeek Harness',
+    resourcesPath: join(root, 'missing-resources'),
+  });
+  assert.equal(absent, null);
+});
+
+test('bootstrap falls back to bundled DSH pnpm.mjs on zero-Node machines with mirror fallback and resolveTianaEnv wiring', async (t) => {
+  resetBootstrapStateForTests();
+  const root = await mkdtemp(join(tmpdir(), 'tiana-zero-node-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const home = join(root, 'dsh-home');
+  const runtimeDir = join(root, 'resources', 'runtime');
+  const primaryRuntime = join(runtimeDir, 'primary-runtime');
+  const pnpmMjs = join(primaryRuntime, 'dependencies', 'pnpm', 'bin', 'pnpm.mjs');
+  const runtimeBin = join(runtimeDir, 'bin');
+  await mkdir(join(primaryRuntime, 'dependencies', 'pnpm', 'bin'), { recursive: true });
+  await mkdir(runtimeBin, { recursive: true });
+  await writeFile(pnpmMjs, '// bundled pnpm\n', 'utf8');
+
+  const env = { DSH_HOME: home, PATH: '', DSH_PRIMARY_RUNTIME: primaryRuntime };
+  const cliDir = pluginCliDir(env);
+  const cliBinDir = pluginCliBinDir(env);
+
+  const calls = [];
+  let cliInstalled = false;
+  const run = async (command, args, runOptions = {}) => {
+    calls.push({ command, args, options: runOptions });
+    if (command.endsWith('npm') || command.endsWith('npx') || command.endsWith('pnpm')) {
+      throw Object.assign(new Error(`spawn ${command} ENOENT`), { code: 'ENOENT' });
+    }
+    if (command.endsWith('tiana') && args[0] === 'version') {
+      if (!cliInstalled) throw Object.assign(new Error('spawn tiana ENOENT'), { code: 'ENOENT' });
+      return { code: 0, stdout: 'tiana 1.0.35\n', stderr: '' };
+    }
+    if (command === process.execPath && args[1] === pnpmMjs && args[2] === 'add' && args[3] === '@tianacloud/cli@latest') {
+      const isMirror = args.includes(`--registry=${CHINA_MIRROR_REGISTRY}`);
+      if (!isMirror) {
+        return { code: 1, stdout: '', stderr: 'ETIMEDOUT default registry' };
+      }
+      await mkdir(cliBinDir, { recursive: true });
+      await writeFile(
+        join(cliBinDir, process.platform === 'win32' ? 'tiana.cmd' : 'tiana'),
+        '#!/bin/sh\nexit 0\n',
+        { mode: 0o755 },
+      );
+      cliInstalled = true;
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    if (command === process.execPath && args[1] === pnpmMjs && args[2] === 'add' && args[3] === '@tianacloud/agent-skills@latest') {
+      if (!args.includes(`--registry=${CHINA_MIRROR_REGISTRY}`)) {
+        return { code: 1, stdout: '', stderr: 'ETIMEDOUT skills registry' };
+      }
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    if (command === process.execPath && args[1]?.endsWith('tiana-skills.mjs') && args[2] === 'install') {
+      await createSkills(home);
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    throw new Error(`unexpected command: ${command} ${args.join(' ')}`);
+  };
+
+  const state = await bootstrap({ env, run, log: () => {} });
+  assert.equal(state.status, 'ok');
+  assert.equal(state.cli.version, '1.0.35');
+  assert.equal(state.cli.binDir, cliBinDir);
+  assert.equal(state.cli.registry, 'china-mirror');
+  assert.equal(state.skills.registry, 'china-mirror');
+
+  const manifest = JSON.parse(await readFile(join(cliDir, 'package.json'), 'utf8'));
+  assert.deepEqual(manifest, { name: 'tiana-plugin-cli', private: true });
+
+  const bundledAddCalls = calls.filter((c) => c.command === process.execPath && c.args[2] === 'add' && c.args[3] === '@tianacloud/cli@latest');
+  assert.equal(bundledAddCalls.length, 2);
+  assert.equal(bundledAddCalls[0].options.shell, false);
+  assert.equal(bundledAddCalls[0].options.cwd, cliDir);
+  assert.equal(bundledAddCalls[0].options.env.ELECTRON_RUN_AS_NODE, '1');
+  assert.equal(bundledAddCalls[0].options.env.DSH_DESKTOP_NODE_EXECUTABLE, process.execPath);
+  assert.ok(bundledAddCalls[0].options.env.PATH.split(delimiter).includes(runtimeBin));
+  assert.deepEqual(bundledAddCalls[0].args, ['--expose-internals', pnpmMjs, 'add', '@tianacloud/cli@latest', '--dir', cliDir]);
+  assert.ok(bundledAddCalls[1].args.includes(`--registry=${CHINA_MIRROR_REGISTRY}`));
+
+  const bundledSkillsAddCalls = calls.filter((c) => c.command === process.execPath && c.args[2] === 'add' && c.args[3] === '@tianacloud/agent-skills@latest');
+  assert.equal(bundledSkillsAddCalls.length, 2);
+  assert.equal(bundledSkillsAddCalls[0].options.shell, false);
+  assert.equal(bundledSkillsAddCalls[0].options.env.ELECTRON_RUN_AS_NODE, '1');
+  assert.ok(bundledSkillsAddCalls[1].args.includes(`--registry=${CHINA_MIRROR_REGISTRY}`));
+  assert.equal(bundledSkillsAddCalls[1].options.env.npm_config_registry, CHINA_MIRROR_REGISTRY);
+  const skillsRunCalls = calls.filter((c) => c.command === process.execPath && c.args[1]?.endsWith('tiana-skills.mjs'));
+  assert.equal(skillsRunCalls.length, 1);
+  assert.equal(skillsRunCalls[0].options.shell, false);
+
+  const resolved = await resolveTianaEnv({
+    env: { DSH_HOME: home, PATH: '/usr/bin', DSH_PRIMARY_RUNTIME: primaryRuntime },
+    run,
+    platform: process.platform,
+  });
+  const pathParts = resolved.PATH.split(delimiter);
+  assert.equal(pathParts[0], cliBinDir, 'pluginCliBinDir should be prepended');
+  assert.equal(pathParts[pathParts.length - 1], runtimeBin, 'DSH runtimeBin should be appended after system PATH');
+  assert.equal(resolved.DSH_DESKTOP_NODE_EXECUTABLE, process.execPath);
+});
+
+test('bootstrap with custom registry force-overrides bundled DSH pnpm.mjs for CLI and skills', async (t) => {
+  resetBootstrapStateForTests();
+  const root = await mkdtemp(join(tmpdir(), 'tiana-zero-node-custom-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const home = join(root, 'dsh-home');
+  const runtimeDir = join(root, 'resources', 'runtime');
+  const primaryRuntime = join(runtimeDir, 'primary-runtime');
+  const pnpmMjs = join(primaryRuntime, 'dependencies', 'pnpm', 'bin', 'pnpm.mjs');
+  const runtimeBin = join(runtimeDir, 'bin');
+  await mkdir(join(primaryRuntime, 'dependencies', 'pnpm', 'bin'), { recursive: true });
+  await mkdir(runtimeBin, { recursive: true });
+  await writeFile(pnpmMjs, '// bundled pnpm\n', 'utf8');
+
+  const forced = 'https://mirrors.cloud.tencent.com/npm';
+  const env = { DSH_HOME: home, PATH: '', DSH_PRIMARY_RUNTIME: primaryRuntime };
+  const cliDir = pluginCliDir(env);
+  const cliBinDir = pluginCliBinDir(env);
+
+  const calls = [];
+  let cliInstalled = false;
+  const run = async (command, args, runOptions = {}) => {
+    calls.push({ command, args, options: runOptions });
+    if (command.endsWith('npm') || command.endsWith('npx') || command.endsWith('pnpm')) {
+      throw Object.assign(new Error(`spawn ${command} ENOENT`), { code: 'ENOENT' });
+    }
+    if (command.endsWith('tiana') && args[0] === 'version') {
+      if (!cliInstalled) throw Object.assign(new Error('spawn tiana ENOENT'), { code: 'ENOENT' });
+      return { code: 0, stdout: 'tiana 1.0.35\n', stderr: '' };
+    }
+    if (command === process.execPath && args[1] === pnpmMjs && args[2] === 'add' && args[3] === '@tianacloud/cli@latest') {
+      await mkdir(cliBinDir, { recursive: true });
+      await writeFile(
+        join(cliBinDir, process.platform === 'win32' ? 'tiana.cmd' : 'tiana'),
+        '#!/bin/sh\nexit 0\n',
+        { mode: 0o755 },
+      );
+      cliInstalled = true;
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    if (command === process.execPath && args[1] === pnpmMjs && args[2] === 'add' && args[3] === '@tianacloud/agent-skills@latest') {
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    if (command === process.execPath && args[1]?.endsWith('tiana-skills.mjs') && args[2] === 'install') {
+      await createSkills(home);
+      return { code: 0, stdout: '', stderr: '' };
+    }
+    throw new Error(`unexpected command: ${command} ${args.join(' ')}`);
+  };
+
+  const state = await bootstrap({ env, run, log: () => {}, registry: `${forced}/` });
+  assert.equal(state.status, 'ok');
+  assert.equal(state.cli.registry, 'custom');
+  assert.equal(state.cli.customRegistry, forced);
+  assert.equal(state.skills.registry, 'custom');
+  assert.equal(state.skills.customRegistry, forced);
+
+  const cliAddCalls = calls.filter((c) => c.command === process.execPath && c.args[2] === 'add' && c.args[3] === '@tianacloud/cli@latest');
+  assert.equal(cliAddCalls.length, 1);
+  assert.equal(cliAddCalls[0].options.shell, false);
+  assert.equal(cliAddCalls[0].options.cwd, cliDir);
+  assert.ok(cliAddCalls[0].args.includes(`--registry=${forced}`));
+  assert.equal(cliAddCalls[0].options.env.npm_config_registry, forced);
+
+  const skillsAddCalls = calls.filter((c) => c.command === process.execPath && c.args[2] === 'add' && c.args[3] === '@tianacloud/agent-skills@latest');
+  assert.equal(skillsAddCalls.length, 1);
+  assert.equal(skillsAddCalls[0].options.shell, false);
+  assert.ok(skillsAddCalls[0].args.includes(`--registry=${forced}`));
+  assert.equal(skillsAddCalls[0].options.env.npm_config_registry, forced);
+  assert.equal(calls.filter((c) => c.command === process.execPath && c.args[1]?.endsWith('tiana-skills.mjs')).length, 1);
+});
+
+test('real runCommand skips missing system managers on empty PATH and executes bundled pnpm.mjs end-to-end', async (t) => {
+  if (process.platform === 'win32') return t.skip('Fake POSIX node/tiana shims run on Linux/macOS.');
+  resetBootstrapStateForTests();
+  const root = await mkdtemp(join(tmpdir(), 'tiana-zero-node-e2e-'));
+  t.after(() => rm(root, { recursive: true, force: true }));
+
+  const emptyHome = join(root, 'empty-home');
+  assert.equal(await resolveNpmGlobalPrefix({ env: { DSH_HOME: emptyHome, PATH: '' } }), undefined);
+  await assert.rejects(
+    () => bootstrap({ env: { DSH_HOME: emptyHome, PATH: '' }, log: () => {} }),
+    /No package manager \(npm, pnpm, or DSH bundled pnpm\) is available/,
+  );
+
+  resetBootstrapStateForTests();
+  const home = join(root, 'dsh-home');
+  const runtimeDir = join(root, 'resources', 'runtime');
+  const primaryRuntime = join(runtimeDir, 'primary-runtime');
+  const pnpmMjs = join(primaryRuntime, 'dependencies', 'pnpm', 'bin', 'pnpm.mjs');
+  const runtimeBin = join(runtimeDir, 'bin');
+  await mkdir(join(primaryRuntime, 'dependencies', 'pnpm', 'bin'), { recursive: true });
+  await mkdir(runtimeBin, { recursive: true });
+
+  // Emulate DSH Desktop's runtime/bin/node shim forwarding to DSH_DESKTOP_NODE_EXECUTABLE
+  await writeFile(
+    join(runtimeBin, 'node'),
+    '#!/bin/sh\nELECTRON_RUN_AS_NODE=1 exec "$DSH_DESKTOP_NODE_EXECUTABLE" --expose-internals "$@"\n',
+    { mode: 0o755 },
+  );
+
+  // Emulate bundled pnpm.mjs handling `add --dir` and `dlx ... install --dir`
+  await writeFile(
+    pnpmMjs,
+    `import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+if (process.env.ELECTRON_RUN_AS_NODE !== '1') {
+  console.error('missing ELECTRON_RUN_AS_NODE=1');
+  process.exit(2);
+}
+const args = process.argv.slice(2);
+const dirIdx = args.indexOf('--dir');
+const dir = dirIdx >= 0 ? args[dirIdx + 1] : process.cwd();
+if (args[0] === 'add' && args[1] === '@tianacloud/cli@latest') {
+  const binDir = join(dir, 'node_modules', '.bin');
+  mkdirSync(binDir, { recursive: true });
+  writeFileSync(
+    join(binDir, 'tiana'),
+    '#!/bin/sh\\nexec node -e "console.log(\\'tiana 1.0.35\\')"\\n',
+    { mode: 0o755 },
+  );
+  process.exit(0);
+}
+if (args[0] === 'add' && args[1] === '@tianacloud/agent-skills@latest') {
+  const skillsBin = join(dir, 'node_modules', '@tianacloud', 'agent-skills', 'bin');
+  mkdirSync(skillsBin, { recursive: true });
+  writeFileSync(
+    join(skillsBin, 'tiana-skills.mjs'),
+    \`import { mkdirSync, writeFileSync } from 'node:fs';
+import { join } from 'node:path';
+const a = process.argv.slice(2);
+const target = a[a.indexOf('--dir') + 1];
+for (const name of \${JSON.stringify(${JSON.stringify(SKILL_NAMES)})}) {
+  const d = join(target, name);
+  mkdirSync(d, { recursive: true });
+  writeFileSync(join(d, 'SKILL.md'), '# ' + name + '\\\\n', 'utf8');
+}
+\`,
+    'utf8',
+  );
+  process.exit(0);
+}
+process.exit(1);
+`,
+    'utf8',
+  );
+
+  const env = { DSH_HOME: home, PATH: '', DSH_PRIMARY_RUNTIME: primaryRuntime };
+  const state = await bootstrap({ env, log: () => {} });
+
+  assert.equal(state.status, 'ok');
+  assert.equal(state.cli.installed, true);
+  assert.equal(state.cli.version, '1.0.35');
+  assert.equal(state.cli.binDir, pluginCliBinDir(env));
+  assert.equal(state.skills.installed, true);
+  for (const name of SKILL_NAMES) {
+    assert.ok(existsSync(join(home, 'skills', name, 'SKILL.md')));
+  }
 });

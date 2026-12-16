@@ -15,7 +15,7 @@ import { accessSync, constants as fsConstants, statSync } from 'node:fs';
 import { access, mkdir, rename, writeFile } from 'node:fs/promises';
 import { homedir } from 'node:os';
 import { StringDecoder } from 'node:string_decoder';
-import { dirname, join } from 'node:path';
+import { dirname, isAbsolute, join } from 'node:path';
 
 const CLI_PACKAGE = '@tianacloud/cli@latest';
 const SKILLS_PACKAGE = '@tianacloud/agent-skills@latest';
@@ -138,6 +138,101 @@ export function statePath(env = process.env) {
 }
 
 /**
+ * Plugin-local directory used when installing the Tiana CLI via DSH's bundled pnpm.
+ * @param {NodeJS.ProcessEnv} env - environment to read.
+ * @returns {string} absolute CLI package directory.
+ */
+export function pluginCliDir(env = process.env) {
+  return join(dshHome(env), 'tiana-plugin', 'cli');
+}
+
+/**
+ * Binary directory inside the plugin-local CLI installation.
+ * @param {NodeJS.ProcessEnv} env - environment to read.
+ * @returns {string} absolute `.bin` directory.
+ */
+export function pluginCliBinDir(env = process.env) {
+  return join(pluginCliDir(env), 'node_modules', '.bin');
+}
+
+/**
+ * Discover DSH Desktop's bundled Node executable + `pnpm.mjs` runtime, if present.
+ * @param {object} [options]
+ * @param {NodeJS.ProcessEnv} [options.env]
+ * @param {readonly string[]} [options.argv]
+ * @param {string} [options.execPath]
+ * @param {string} [options.resourcesPath]
+ * @returns {{ execPath: string, pnpmMjs: string, runtimeBin: string | null } | null}
+ */
+export function resolveBundledPnpm({
+  env = process.env,
+  argv = process.argv,
+  execPath = process.execPath,
+  resourcesPath = process.resourcesPath,
+} = {}) {
+  if (typeof execPath !== 'string' || execPath.trim().length === 0) return null;
+  const primaryRuntime = getEnvCaseInsensitive(env, 'DSH_PRIMARY_RUNTIME');
+  const trimmedPrimary = typeof primaryRuntime === 'string' ? primaryRuntime.trim() : '';
+
+  const pnpmCandidates = [];
+  if (trimmedPrimary.length > 0) {
+    pnpmCandidates.push(join(trimmedPrimary, 'dependencies', 'pnpm', 'bin', 'pnpm.mjs'));
+  }
+  let argvPnpmIndex = -1;
+  if (Array.isArray(argv)) {
+    for (let index = 0; index < argv.length; index += 1) {
+      const entry = argv[index];
+      if (typeof entry === 'string' && isAbsolute(entry) && /(?:^|[\\/])pnpm\.mjs$/i.test(entry)) {
+        if (argvPnpmIndex === -1) argvPnpmIndex = index;
+        pnpmCandidates.push(entry);
+      }
+    }
+  }
+  if (typeof resourcesPath === 'string' && resourcesPath.trim().length > 0) {
+    pnpmCandidates.push(join(resourcesPath.trim(), 'runtime', 'primary-runtime', 'dependencies', 'pnpm', 'bin', 'pnpm.mjs'));
+  }
+
+  const pnpmMjs = pnpmCandidates.find((candidate) => isExistingFile(candidate));
+  if (pnpmMjs === undefined) return null;
+
+  const runtimeBinCandidates = [];
+  if (trimmedPrimary.length > 0) {
+    runtimeBinCandidates.push(join(trimmedPrimary, '..', 'bin'));
+  }
+  const pnpmRoot = dirname(dirname(dirname(dirname(pnpmMjs))));
+  runtimeBinCandidates.push(join(dirname(pnpmRoot), 'bin'));
+  runtimeBinCandidates.push(join(pnpmRoot, 'bin'));
+  if (Array.isArray(argv)) {
+    const matchedIndex = argv.indexOf(pnpmMjs);
+    const idx = matchedIndex !== -1 ? matchedIndex : argvPnpmIndex;
+    if (idx !== -1 && typeof argv[idx + 1] === 'string' && argv[idx + 1].trim().length > 0) {
+      runtimeBinCandidates.push(argv[idx + 1]);
+    }
+  }
+
+  const runtimeBin = runtimeBinCandidates.find((candidate) => isExistingDir(candidate)) ?? null;
+  return { execPath, pnpmMjs, runtimeBin };
+}
+
+/**
+ * Decode child process bytes as UTF-8, falling back to GB18030/CP936 for Chinese Windows cmd.exe output.
+ * @param {Buffer} buffer - raw process output bytes.
+ * @returns {string} decoded text.
+ */
+export function decodeProcessOutput(buffer) {
+  if (!Buffer.isBuffer(buffer) || buffer.length === 0) return '';
+  try {
+    return new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+  } catch {
+    try {
+      return new TextDecoder('gb18030').decode(buffer);
+    } catch {
+      return buffer.toString('utf8');
+    }
+  }
+}
+
+/**
  * Run one command and collect a bounded output tail.
  * @param {string} command - executable name or absolute path.
  * @param {readonly string[]} args - argv without the executable.
@@ -148,6 +243,7 @@ export function statePath(env = process.env) {
  * @param {AbortSignal} [options.signal] - cancellation.
  * @param {boolean} [options.killProcessGroup] - terminate build descendants together on POSIX.
  * @param {number} [options.stdoutLimit] - capture complete stdout up to this character limit, failing on overflow.
+ * @param {boolean} [options.shell] - override shell execution (defaults to true on Windows).
  * @returns {Promise<{code: number|null, signal: string|null, stdout: string, stderr: string, command: string, args: readonly string[]}>}
  */
 export function runCommand(command, args, options = {}) {
@@ -158,6 +254,7 @@ export function runCommand(command, args, options = {}) {
     signal,
     stdoutLimit,
     killProcessGroup = false,
+    shell = process.platform === 'win32',
   } = options;
 
   return new Promise((resolve, reject) => {
@@ -174,7 +271,7 @@ export function runCommand(command, args, options = {}) {
         stdio: ['ignore', 'pipe', 'pipe'],
         windowsHide: true,
         detached: killProcessGroup && process.platform !== 'win32',
-        shell: process.platform === 'win32',
+        shell,
       });
     } catch (error) {
       reject(error);
@@ -182,8 +279,9 @@ export function runCommand(command, args, options = {}) {
     }
 
     let stdout = '';
-    const stdoutDecoder = new StringDecoder('utf8');
-    let stderr = '';
+    const stdoutDecoder = stdoutLimit !== undefined ? new StringDecoder('utf8') : null;
+    const stdoutCollector = stdoutLimit === undefined ? createTailCollector(MAX_OUTPUT) : null;
+    const stderrCollector = createTailCollector(MAX_OUTPUT);
     let settled = false;
     let timeout;
     let killTimer;
@@ -225,23 +323,31 @@ export function runCommand(command, args, options = {}) {
       }));
     }, timeoutMs);
 
-    const collectStdout = (text) => {
+    const collectStdoutText = (text) => {
       if (settled) return;
-      stdout = stdoutLimit === undefined ? tail(stdout, text) : stdout + text;
-      if (stdoutLimit !== undefined && stdout.length > stdoutLimit) {
+      stdout += text;
+      if (stdout.length > stdoutLimit) {
         stop();
         finish(reject, Object.assign(new Error('Tiana CLI JSON output exceeded its size limit.'), { code: 'CLI_OUTPUT_TOO_LARGE' }));
       }
     };
-    child.stdout?.on('data', (chunk) => collectStdout(stdoutDecoder.write(chunk)));
+    child.stdout?.on('data', (chunk) => {
+      if (stdoutDecoder !== null) collectStdoutText(stdoutDecoder.write(chunk));
+      else appendTailChunk(stdoutCollector, chunk);
+    });
     child.stderr?.on('data', (chunk) => {
-      stderr = tail(stderr, chunk);
+      appendTailChunk(stderrCollector, chunk);
     });
     child.on('error', (error) => {
       finish(reject, Object.assign(error, { command, args }));
     });
     child.on('close', (code, signalName) => {
-      collectStdout(stdoutDecoder.end());
+      if (stdoutDecoder !== null) {
+        collectStdoutText(stdoutDecoder.end());
+      } else {
+        stdout = decodeTailCollector(stdoutCollector);
+      }
+      const stderr = decodeTailCollector(stderrCollector);
       finish(resolve, { code, signal: signalName, stdout, stderr, command, args });
     });
   });
@@ -260,6 +366,10 @@ export async function resolveNpmGlobalPrefix({
   const cacheKey = `${getEnvCaseInsensitive(env, 'npm_config_prefix') ?? ''}|${getPathValue(env)}`;
   if (useCache && !forceRefresh && cachedNpmPrefix !== null && cachedNpmPrefix.key === cacheKey) {
     return cachedNpmPrefix.prefix;
+  }
+  if (useCache && !isCommandOnPath(commandName('npm'), env)) {
+    cachedNpmPrefix = { key: cacheKey, prefix: undefined };
+    return undefined;
   }
   try {
     const result = await run(commandName('npm'), ['prefix', '-g'], {
@@ -305,8 +415,20 @@ async function resolveTianaEnvWithPrefix({
       candidates.push(join(appData.trim(), 'npm'));
     }
   }
+  candidates.push(pluginCliBinDir(baseEnv));
   const existing = candidates.filter((dir) => isExistingDir(dir));
-  return { env: prependPathEntries(baseEnv, existing, platform), prefix };
+  let nextEnv = prependPathEntries(baseEnv, existing, platform);
+  const bundled = resolveBundledPnpm({ env: baseEnv });
+  if (bundled !== null) {
+    if (bundled.runtimeBin) {
+      nextEnv = appendPathEntries(nextEnv, [bundled.runtimeBin], platform);
+    }
+    const existingNodeExec = getEnvCaseInsensitive(nextEnv, 'DSH_DESKTOP_NODE_EXECUTABLE');
+    if (typeof existingNodeExec !== 'string' || existingNodeExec.trim().length === 0) {
+      nextEnv = setEnvCaseInsensitive(nextEnv, 'DSH_DESKTOP_NODE_EXECUTABLE', bundled.execPath);
+    }
+  }
+  return { env: nextEnv, prefix };
 }
 
 /**
@@ -607,18 +729,35 @@ async function installCli(env, run, log, signal, onRegistryFallback, resolvedPre
     }
   }
 
+  const bundled = resolveBundledPnpm({ env });
+  if (bundled !== null) {
+    const cliDir = pluginCliDir(env);
+    managers.push({
+      command: bundled.execPath,
+      isBundled: true,
+      shell: false,
+      cwd: cliDir,
+      prepare: () => ensurePluginCliManifest(cliDir),
+      localArgs: ['--expose-internals', bundled.pnpmMjs, 'add', CLI_PACKAGE, '--dir', cliDir],
+      mirrorArgs: ['--expose-internals', bundled.pnpmMjs, 'add', CLI_PACKAGE, '--dir', cliDir, `--registry=${CHINA_MIRROR_REGISTRY}`],
+      forcedArgs: (reg) => ['--expose-internals', bundled.pnpmMjs, 'add', CLI_PACKAGE, '--dir', cliDir, `--registry=${reg}`],
+      env: buildBundledPnpmEnv(env, bundled),
+    });
+  }
+
   return runRegistryInstall(
     managers,
     run,
     log,
     signal,
     onRegistryFallback,
-    'No package manager was available to install the Tiana CLI',
+    'No package manager (npm, pnpm, or DSH bundled pnpm) is available to install the Tiana CLI. Please install Node.js and retry.',
     forcedRegistry,
   );
 }
 
 async function installSkills(env, skillsDir, run, log, signal, onRegistryFallback, forcedRegistry) {
+  const pnpmDlxSubArgs = ['dlx', `--package=${SKILLS_PACKAGE}`, 'tiana-skills', 'install', '--dir', skillsDir];
   const managers = [
     {
       command: commandName('npx'),
@@ -629,12 +768,40 @@ async function installSkills(env, skillsDir, run, log, signal, onRegistryFallbac
     },
     {
       command: commandName('pnpm'),
-      localArgs: ['dlx', SKILLS_PACKAGE, 'install', '--dir', skillsDir],
-      mirrorArgs: ['dlx', SKILLS_PACKAGE, 'install', '--dir', skillsDir],
-      forcedArgs: () => ['dlx', SKILLS_PACKAGE, 'install', '--dir', skillsDir],
+      localArgs: pnpmDlxSubArgs,
+      mirrorArgs: pnpmDlxSubArgs,
+      forcedArgs: () => pnpmDlxSubArgs,
       env,
     },
   ];
+
+  const bundled = resolveBundledPnpm({ env });
+  if (bundled !== null) {
+    const cliDir = pluginCliDir(env);
+    const bundledEnv = buildBundledPnpmEnv(env, bundled);
+    const skillsEntry = join(cliDir, 'node_modules', '@tianacloud', 'agent-skills', 'bin', 'tiana-skills.mjs');
+    managers.push({
+      command: bundled.execPath,
+      isBundled: true,
+      shell: false,
+      cwd: cliDir,
+      prepare: () => ensurePluginCliManifest(cliDir),
+      localArgs: ['--expose-internals', bundled.pnpmMjs, 'add', SKILLS_PACKAGE, '--dir', cliDir],
+      mirrorArgs: ['--expose-internals', bundled.pnpmMjs, 'add', SKILLS_PACKAGE, '--dir', cliDir, `--registry=${CHINA_MIRROR_REGISTRY}`],
+      forcedArgs: (reg) => ['--expose-internals', bundled.pnpmMjs, 'add', SKILLS_PACKAGE, '--dir', cliDir, `--registry=${reg}`],
+      env: bundledEnv,
+      afterInstall: async () => {
+        const result = await run(
+          bundled.execPath,
+          ['--expose-internals', skillsEntry, 'install', '--dir', skillsDir],
+          { env: bundledEnv, cwd: cliDir, shell: false, timeoutMs: INSTALL_ATTEMPT_TIMEOUT_MS, signal },
+        );
+        if (result.code !== 0) {
+          throw new Error(`tiana-skills exited with ${result.code}: ${lastOutput(result)}`);
+        }
+      },
+    });
+  }
 
   return runRegistryInstall(
     managers,
@@ -642,9 +809,34 @@ async function installSkills(env, skillsDir, run, log, signal, onRegistryFallbac
     log,
     signal,
     onRegistryFallback,
-    'No installer was available to install the Tiana skills',
+    'No package manager (npx, pnpm, or DSH bundled pnpm) is available to install the Tiana skills. Please install Node.js and retry.',
     forcedRegistry,
   );
+}
+
+function buildManagerRunOptions(manager, env, signal) {
+  return {
+    env,
+    timeoutMs: INSTALL_ATTEMPT_TIMEOUT_MS,
+    signal,
+    ...(manager.shell !== undefined ? { shell: manager.shell } : {}),
+    ...(manager.cwd !== undefined ? { cwd: manager.cwd } : {}),
+  };
+}
+
+async function prepareManager(manager, run, log) {
+  if (!manager.isBundled && run === runCommand && !isCommandOnPath(manager.command, manager.env)) {
+    return { ready: false };
+  }
+  if (!manager.prepare) return { ready: true };
+  try {
+    await manager.prepare();
+    return { ready: true };
+  } catch (error) {
+    if (error?.code === 'ABORTED') throw error;
+    log(error instanceof Error ? error.message : String(error));
+    return { ready: false, error };
+  }
 }
 
 async function runRegistryInstall(
@@ -660,18 +852,20 @@ async function runRegistryInstall(
   if (forcedRegistry !== undefined) {
     for (const manager of managers) {
       throwIfAborted(signal);
+      const prep = await prepareManager(manager, run, log);
+      if (!prep.ready) {
+        if (prep.error !== undefined) lastError = prep.error;
+        continue;
+      }
       const args = manager.forcedArgs(forcedRegistry);
       const forcedEnv = withRegistryTimeoutEnv(
         setEnvCaseInsensitive(manager.env, 'npm_config_registry', forcedRegistry),
       );
       try {
         log(`Running with custom registry: ${manager.command} ${args.join(' ')}`);
-        const result = await run(manager.command, args, {
-          env: forcedEnv,
-          timeoutMs: INSTALL_ATTEMPT_TIMEOUT_MS,
-          signal,
-        });
+        const result = await run(manager.command, args, buildManagerRunOptions(manager, forcedEnv, signal));
         if (result.code === 0) {
+          await manager.afterInstall?.();
           return { registry: 'custom', customRegistry: forcedRegistry };
         }
         lastError = new Error(`${manager.command} exited with ${result.code}: ${lastOutput(result)}`);
@@ -689,17 +883,19 @@ async function runRegistryInstall(
 
   for (const manager of managers) {
     throwIfAborted(signal);
+    const prep = await prepareManager(manager, run, log);
+    if (!prep.ready) {
+      if (prep.error !== undefined) lastError = prep.error;
+      continue;
+    }
     const localEnv = withRegistryTimeoutEnv(manager.env);
     let skipMirror = isChinaMirrorConfigured(manager.env);
 
     try {
       log(`Running ${manager.command} ${manager.localArgs.join(' ')}`);
-      const result = await run(manager.command, manager.localArgs, {
-        env: localEnv,
-        timeoutMs: INSTALL_ATTEMPT_TIMEOUT_MS,
-        signal,
-      });
+      const result = await run(manager.command, manager.localArgs, buildManagerRunOptions(manager, localEnv, signal));
       if (result.code === 0) {
+        await manager.afterInstall?.();
         return { registry: skipMirror ? 'china-mirror' : 'local' };
       }
       lastError = new Error(`${manager.command} exited with ${result.code}: ${lastOutput(result)}`);
@@ -718,19 +914,15 @@ async function runRegistryInstall(
 
     throwIfAborted(signal);
     onRegistryFallback?.(CHINA_MIRROR_REGISTRY);
-    const mirrorEnv = withRegistryTimeoutEnv({
-      ...manager.env,
-      npm_config_registry: CHINA_MIRROR_REGISTRY,
-    });
+    const mirrorEnv = withRegistryTimeoutEnv(
+      setEnvCaseInsensitive(manager.env, 'npm_config_registry', CHINA_MIRROR_REGISTRY),
+    );
 
     try {
       log(`Retrying with China mirror: ${manager.command} ${manager.mirrorArgs.join(' ')}`);
-      const result = await run(manager.command, manager.mirrorArgs, {
-        env: mirrorEnv,
-        timeoutMs: INSTALL_ATTEMPT_TIMEOUT_MS,
-        signal,
-      });
+      const result = await run(manager.command, manager.mirrorArgs, buildManagerRunOptions(manager, mirrorEnv, signal));
       if (result.code === 0) {
+        await manager.afterInstall?.();
         return { registry: 'china-mirror' };
       }
       lastError = new Error(`${manager.command} exited with ${result.code}: ${lastOutput(result)}`);
@@ -743,6 +935,27 @@ async function runRegistryInstall(
   }
 
   throw lastError ?? new Error(fallbackErrorMessage);
+}
+
+function buildBundledPnpmEnv(env, bundled, platform = process.platform) {
+  let next = setEnvCaseInsensitive(env, 'ELECTRON_RUN_AS_NODE', '1');
+  next = setEnvCaseInsensitive(next, 'DSH_DESKTOP_NODE_EXECUTABLE', bundled.execPath);
+  if (bundled.runtimeBin) {
+    next = appendPathEntries(next, [bundled.runtimeBin], platform);
+  }
+  return next;
+}
+
+async function ensurePluginCliManifest(cliDir) {
+  await mkdir(cliDir, { recursive: true });
+  const manifestPath = join(cliDir, 'package.json');
+  if (!isExistingFile(manifestPath)) {
+    await writeFile(
+      manifestPath,
+      `${JSON.stringify({ name: 'tiana-plugin-cli', private: true }, null, 2)}\n`,
+      'utf8',
+    );
+  }
 }
 
 function withRegistryTimeoutEnv(env) {
@@ -809,7 +1022,7 @@ function normalizePathEntry(dir, platform) {
   return trimmed.length > 1 ? trimmed.replace(/\/+$/, '') : trimmed;
 }
 
-function prependPathEntries(env, dirs, platform = process.platform) {
+function mergePathEntries(env, dirs, position, platform = process.platform) {
   if (!Array.isArray(dirs) || dirs.length === 0) return env;
   const sep = platform === 'win32' ? ';' : ':';
   const pathKey = getPathKey(env);
@@ -827,15 +1040,35 @@ function prependPathEntries(env, dirs, platform = process.platform) {
   }
 
   if (additions.length === 0) return env;
+  const combined = position === 'prepend'
+    ? [...additions, ...existingEntries]
+    : [...existingEntries, ...additions];
   return {
     ...env,
-    [pathKey]: [...additions, ...existingEntries].join(sep),
+    [pathKey]: combined.join(sep),
   };
+}
+
+function prependPathEntries(env, dirs, platform = process.platform) {
+  return mergePathEntries(env, dirs, 'prepend', platform);
+}
+
+function appendPathEntries(env, dirs, platform = process.platform) {
+  return mergePathEntries(env, dirs, 'append', platform);
 }
 
 function isExistingDir(dir) {
   try {
     return statSync(dir).isDirectory();
+  } catch {
+    return false;
+  }
+}
+
+function isExistingFile(filePath) {
+  if (typeof filePath !== 'string' || filePath.length === 0) return false;
+  try {
+    return statSync(filePath).isFile();
   } catch {
     return false;
   }
@@ -931,6 +1164,18 @@ function findPnpmHome(env, platform = process.platform) {
   }
 }
 
+function isCommandOnPath(command, env, platform = process.platform) {
+  if (typeof command !== 'string' || command.length === 0) return false;
+  if (command.includes('/') || command.includes('\\')) {
+    return isExistingFile(command);
+  }
+  if (platform === 'win32') {
+    const base = command.replace(/\.(cmd|exe)$/i, '');
+    return findOnPath(getPathValue(env), [`${base}.cmd`, `${base}.exe`, base], platform) !== undefined;
+  }
+  return findOnPath(getPathValue(env), [command], platform) !== undefined;
+}
+
 function findOnPath(pathValue, names, platform = process.platform) {
   const sep = platform === 'win32' ? ';' : ':';
   const mode = platform === 'win32' ? fsConstants.F_OK : fsConstants.X_OK;
@@ -958,8 +1203,60 @@ function firstNonEmptyLine(text) {
   return '';
 }
 
-function tail(existing, chunk) {
-  return (existing + chunk.toString()).slice(-MAX_OUTPUT);
+function createTailCollector(maxBytes = MAX_OUTPUT) {
+  return { chunks: [], totalBytes: 0, maxBytes, truncated: false };
+}
+
+function appendTailChunk(collector, chunk) {
+  const buf = Buffer.isBuffer(chunk) ? chunk : Buffer.from(chunk);
+  if (buf.length === 0) return;
+  if (buf.length >= collector.maxBytes) {
+    if (collector.totalBytes > 0 || buf.length > collector.maxBytes) {
+      collector.truncated = true;
+    }
+    collector.chunks = [buf.subarray(buf.length - collector.maxBytes)];
+    collector.totalBytes = collector.maxBytes;
+    return;
+  }
+  collector.chunks.push(buf);
+  collector.totalBytes += buf.length;
+  while (collector.totalBytes > collector.maxBytes) {
+    collector.truncated = true;
+    const excess = collector.totalBytes - collector.maxBytes;
+    const first = collector.chunks[0];
+    if (first.length <= excess) {
+      collector.chunks.shift();
+      collector.totalBytes -= first.length;
+    } else {
+      collector.chunks[0] = first.subarray(excess);
+      collector.totalBytes -= excess;
+    }
+  }
+}
+
+function decodeTailCollector(collector) {
+  if (collector.totalBytes === 0) return '';
+  const buffer = collector.chunks.length === 1
+    ? collector.chunks[0]
+    : Buffer.concat(collector.chunks, collector.totalBytes);
+  if (collector.truncated) {
+    try {
+      return new TextDecoder('utf-8', { fatal: true }).decode(buffer);
+    } catch {
+      let skip = 0;
+      while (skip < 3 && skip < buffer.length && (buffer[skip] & 0xc0) === 0x80) {
+        skip += 1;
+      }
+      if (skip > 0 && skip < buffer.length) {
+        try {
+          return new TextDecoder('utf-8', { fatal: true }).decode(buffer.subarray(skip));
+        } catch {
+          // Fall back to full GB18030/UTF-8 decoding.
+        }
+      }
+    }
+  }
+  return decodeProcessOutput(buffer);
 }
 
 function lastOutput(result) {
