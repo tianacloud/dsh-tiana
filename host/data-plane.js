@@ -7,8 +7,7 @@
  * and purged immediately whenever the space switches or the user signs out.
  */
 import { randomUUID } from 'node:crypto';
-import { createClient } from '@libsql/client/web';
-import { createTianaFetch } from '@tianacloud/serverless';
+import { createClient, createTianaFetch } from '../dist/sdk.js';
 import { mgrRequest, readCliAccessToken, resolveApiOrigin } from './mgr-client.js';
 
 const SQL_REQUEST_BYTES = 1 * 1024 * 1024;

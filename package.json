@@ -1,6 +1,6 @@
 {
   "name": "@tianacloud/dsh-tiana",
-  "version": "0.12.2",
+  "version": "0.12.3",
   "type": "module",
   "description": "DeepSeek Harness 的 Tiana 插件：浏览应用模板、本地开发预览、管理站点与空间。",
   "license": "Apache-2.0",
@@ -35,7 +35,8 @@
     "bootstrap": "node scripts/bootstrap.mjs",
     "test": "node --test test/*.test.mjs",
     "pack:check": "npm pack --dry-run",
-    "test:ui": "node --test test/ui/*.test.mjs"
+    "test:ui": "node --test test/ui/*.test.mjs",
+    "prepare": "node scripts/build-host-sdk.mjs"
   },
   "exports": {
     ".": "./host-main.js",
@@ -61,7 +62,9 @@
     "scripts/bootstrap.mjs",
     "README.md",
     "README.en.md",
-    "LICENSE"
+    "LICENSE",
+    "dist/sdk.js",
+    "dist/THIRD-PARTY.txt"
   ],
   "dsh": {
     "bundle": {
@@ -81,9 +84,7 @@
     "playwright": "^1.65.1",
     "react": "^19.3.1",
     "react-dom": "^19.3.1",
-    "vite": "^7.3.7"
-  },
-  "dependencies": {
+    "vite": "^7.3.7",
     "@libsql/client": "^0.18.0",
     "@tianacloud/serverless": "^0.3.3"
   }

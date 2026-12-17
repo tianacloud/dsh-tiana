@@ -9,7 +9,7 @@ const root = fileURLToPath(new URL('../', import.meta.url));
 const directory = path.resolve(process.argv[2] ?? 'dist/npm-release');
 mkdirSync(directory, { recursive: true });
 const [packed] = JSON.parse(
-  execFileSync('npm', ['pack', '--ignore-scripts', '--json', '--pack-destination', directory], {
+  execFileSync('npm', ['pack', '--json', '--pack-destination', directory], {
     cwd: root,
     encoding: 'utf8',
   }),
